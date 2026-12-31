@@ -1,20 +1,18 @@
-Taobao単体スキルを更新し、Muse VMで地域別の公式一覧を検証してください。
+Taobao単体スキルを更新し、Muse VMで店舗経由の旧型番検索を実証して。
+
 https://raw.githubusercontent.com/Dayvigo/taobao-muse/main/taobao.zip
-を一時ディレクトリに取得し、内容を確認して ~/workspace/custom-skills/taobao/ に反映してください。他のスキルは変更しないでください。SKILL.md を読み、同じディレクトリから次を順に実行してください。
 
-python3 -B scripts/search.py "小米手环10 NFC" --quote --regional --no-filters > band10-regional.json
-python3 -B scripts/search.py "小米手环9 NFC" --quote --regional --no-filters > band9-regional.json
+一時ディレクトリで内容を確認し、~/workspace/custom-skills/taobao/ を更新。他のスキルは変更しないで。SKILL.mdを読み、同じディレクトリで次の1コマンドを実行して。
 
-この2件では sort、priceRange、ページ指定を使わず、sources の全URLに ? がないことも確認してください。公式の world.taobao.com とスキルが許可する地域別サブドメインだけを使い、TLS検証を有効にし、ログイン・ブラウザ・APIキー・外部カタログ・検索抜粋・過去の取得結果は使わないでください。認証要求やアクセス検証、通信制限に当たったら停止してください。
+python3 -B scripts/search.py "小米手环10 NFC" --shops 12 --also-model "小米手环9" --quote --extra "小米手环11" --extra "小米手环10正品" > band-shops.json
 
-別テストとして、通常の拡張検索が効かない場合の停止判定を確認してください。この結果は地域別の2件と混ぜないでください。
-python3 -B scripts/search.py "小米手环10 NFC" --expand --window 200-300 --window 350-450 > filter-check.json
+今回の検証は world.taobao.com の公開商品一覧・商品詳細・店舗ページだけ。TLS検証を有効にし、ログイン、ブラウザ、APIキー、外部サービス、検索抜粋、過去の取得結果は使わない。sort、priceRange、ページ指定が使われていないことも確認。認証・アクセス検証・通信制限が出たら停止し、再実行しないで。
 
-各JSONを添付し、次の内容を報告してください。
-・実際に試した地域、簡体字・繁体字の検索語、地域ごとの取得数と新規ID数
-・延べ件数、重複数、統合後件数、除外理由、詳細照合結果
-・same_order_as、skipped_repeats、parameter_mismatches、collection_stop、detail_stop
-・10 Pro、11、中古、付属品、複数仕様が混入していないか
-・採用店舗、淘宝と天猫の内訳、CNY表示額、公式商品URL
-
-3店舗以上なら全採用店の中央値を主にして範囲と平均を補足。5店舗以上なら外れ値分析も併記してください。3店舗未満なら相場算出不可とし、取得範囲内の不足と出品ゼロを区別してください。
+次を日本語で報告し、band-shops.json を添付して。
+・検索語、検索一覧の初出ID数、店舗候補数、訪問成功数、店舗名と公式URL
+・shop_visits の via、detail_status、link_present、related_count、各店舗の returned と new_ids
+・shop_rows、shop_new_ids、related_new_ids、統合後件数
+・10 NFC は quote、9 NFC は comparison.quote を使い、機種別に型番・仕様の除外理由、詳細成功数、採用店舗・市場・公式URLとCNY価格を報告
+・Pro、標準版、複数仕様、中古品、付属品を混ぜていないか確認
+・3店舗以上なら中央値を主に範囲と平均を補足。5店舗以上なら外れ値分析も併記。3店舗未満は相場算出不可
+・collection_stop、detail_stop、partial があれば部分結果と明記。取得範囲内で見つからないことと、出品ゼロを区別して。

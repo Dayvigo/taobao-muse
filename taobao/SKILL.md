@@ -21,6 +21,18 @@ python3 -B scripts/search.py "小米手环" --model "小米手环10Pro" --spec "
 
 quote.status が ok なら採用商品を再点検し、型番・仕様、店舗数、中央値、範囲、平均、確認日時、採用リンク、除外理由を日本語で返す。wide_spread が true なら最高値が最低値の3倍以上と注意する。商品タイトルで指定仕様を照合した参考出品価格であり、SKU選択後の支払額・送料・在庫・成約額は未確認。別仕様や付属品の混入が判明したら集計を採用せず、条件を追加して再確認する。target_incomplete は条件不足、insufficient_samples は採用3店舗未満。いずれも相場を断定しない。
 
+## 店舗から旧型番を探す
+
+商品詳細や店舗からの探索を頼まれた場合、または小米手環の旧型番が通常検索で見つからない場合に使う。店舗探索は並び替え・価格帯・ページ指定を使わない。次の例は同じ店舗一覧から2機種を別々に集計する。
+
+~~~sh
+python3 -B scripts/search.py "小米手环10 NFC" --shops 12 --also-model "小米手环9" --quote --extra "小米手环11" --extra "小米手环10正品"
+~~~
+
+訪問先は公式の world.taobao.com/product/、/item/、/dianpu/ 配下のみ。別世代やProは店舗発見の手掛かりに限る。shop_visits で詳細と店舗の取得状況、shop_rows、shop_new_ids、related_new_ids を確認する。店舗に全商品が掲載される保証はない。元の機種は quote、もう一方は comparison.quote を確認する。両方の母集団は共通なので取得総数を足さない。
+
+access_check ならそこで終了し、再試行や別経路での続行をしない。collection_stop、detail_stop、quote.partial を確認し、途中までの結果と明記する。3店舗未満では数値を推測しない。複数仕様の選択ページ、標準版、Proや付属品の価格をNFC版に使わない。
+
 ## 地域別検索とMuse VMの診断
 
 並び替え・価格帯が反映されない環境では次を使う。認証要求時には経路を切り替えず停止する。

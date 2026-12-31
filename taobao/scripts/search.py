@@ -25,13 +25,54 @@ def price(value):
         return None
 
 
-def parse(html, query=None, expected=None):
+def numeric_id(value):
+    return str(value) if re.fullmatch(r"[1-9][0-9]{0,23}", str(value)) else None
+
+
+def shop_url(ident):
+    if not numeric_id(ident):
+        raise ValueError("invalid shop ID")
+    return ROOT + "/dianpu/" + str(ident) + ".htm"
+
+
+def cards_from_rows(rows, shop_id=None, shop_name=None):
+    items = {}
+    for row in rows:
+        if not isinstance(row, dict) or not row.get("itemIdStr") or not numeric_id(row.get("itemId")):
+            continue
+        ident = str(row["itemId"])
+        url = ROOT + "/item/" + row["itemIdStr"] + ".htm"
+        if not ident.isdigit() or not ITEM.fullmatch(url) or not row.get("itemName"):
+            continue
+        items.setdefault(ident, dict(id=ident, title=row["itemName"], shop=shop_name or row.get("shopName"),
+                         shop_id=shop_id or numeric_id(row.get("shopId")),
+                         display_cny=price(row.get("discntPriceYuan")) or price(row.get("priceZKYuanDouble")),
+                         market="unknown", url=url))
+    return list(items.values())
+
+
+def parse(html, query=None, expected=None, shop_id=None):
+    if "_____tmd_____/punish" in html or "x5secdata=" in html and "sessionStorage.x5referer" in html:
+        return {"status": "access_check"}
     match = re.search(r'var\s+b\s*=\s*(?=\{"appData")', html)
     if not match:
         return {"status": "unconfirmed"}
     state = json.JSONDecoder().raw_decode(html, match.end())[0]["loaderData"]
+    if shop_id is not None:
+        modules = state["shop-pc"]["data"]["httpData"]
+        shops = modules["shopListModuleResponse"]["shopList"]
+        if len(shops) != 1 or numeric_id(shops[0].get("shopId")) != shop_id:
+            return {"status": "shop_mismatch"}
+        name = shops[0]["shopName"]
+        listing = modules["itemListModuleResponse"]
+        if listing.get("success") is False:
+            return {"status": "shop_unavailable"}
+        items = cards_from_rows(listing.get("itemList") or [], shop_id, name)
+        return dict(status="shop_cards" if items else "empty_shop", items=items,
+                    shop_id=shop_id, shop=name, total_pages=(listing.get("page") or {}).get("totalPages"))
     if query is None:
-        data = state["pdp-pc"]["data"]["httpData"]["normalItemResponse"]
+        modules = state["pdp-pc"]["data"]["httpData"]
+        data = modules["normalItemResponse"]
         if not data.get("itemExist") or data.get("success") is False:
             return {"status": "unavailable"}
         item = data["item"]
@@ -40,7 +81,14 @@ def parse(html, query=None, expected=None):
             return {"status": "id_mismatch"}
         market = item.get("seoItemType")
         p = data.get("itemPrice") or {}
+        sid = numeric_id((data.get("seller") or {}).get("shopId"))
+        related = []
+        for key in ("itemListModuleResponse", "relatedItemModuleResponse", "recommendItemModuleResponse"):
+            related.extend(cards_from_rows((modules.get(key) or {}).get("itemList") or []))
         return dict(status="detail", id=ident, title=item.get("title"),
+                    shop_id=sid, shop_url=shop_url(sid) if sid else None,
+                    shop_link_present=bool(sid and shop_url(sid) in html),
+                    related=[x for x in related if x["id"] != ident],
                     location=item.get("location"), shop=(data.get("seller") or {}).get("shopName"),
                     market=market if market in ("tmall", "taobao") else "unknown",
                     range_price=p.get("hasRangePrice"), original_cny=price(p.get("originalPrice")),
@@ -49,26 +97,22 @@ def parse(html, query=None, expected=None):
     if norm(data["pageData"]["keyword"]) != norm(query):
         return {"status": "keyword_mismatch"}
     rows = data["httpData"]["itemListModuleResponse"]["itemList"]
-    items = {}
-    for row in rows:
-        ident = str(row["itemId"])
-        url = ROOT + "/item/" + row["itemIdStr"] + ".htm"
-        if not ident.isdigit() or not ITEM.fullmatch(url) or not row.get("itemName"):
-            continue
-        items.setdefault(ident, dict(id=ident, title=row["itemName"], shop=row.get("shopName"),
-                         display_cny=price(row.get("discntPriceYuan")) or price(row.get("priceZKYuanDouble")),
-                         market="unknown", url=url))
+    items = cards_from_rows(rows)
     page = data["httpData"]["itemListModuleResponse"].get("page") or {}
-    return dict(status="cards" if items else "unconfirmed", items=list(items.values()),
+    return dict(status="cards" if items else "unconfirmed", items=items,
                 page_no=page.get("pageNo"), total_pages=page.get("totalPages"),
                 sort=data["pageData"].get("sort"), price_window=data["pageData"].get("priceRange"))
 
 
-def fetch(url, query=None, expected=None, *, order="", window="", page=1, region="world"):
+def fetch(url, query=None, expected=None, *, shop_id=None, order="", window="", page=1, region="world"):
     report = dict(url=url, checked_utc=datetime.now(timezone.utc).isoformat())
     if query is not None:
         report.update(query=query, items=[])
-    if not (ITEM.fullmatch(url) if query is None else url == listing_url(query, order, window, page, region)):
+    if shop_id is not None:
+        valid = query is None and numeric_id(shop_id) and url == shop_url(shop_id)
+    else:
+        valid = ITEM.fullmatch(url) if query is None else url == listing_url(query, order, window, page, region)
+    if not valid:
         return dict(report, status="invalid_url")
     try:
         proc = subprocess.run(["curl", "-q", "-sS", "--compressed", "--max-time", "25",
@@ -87,7 +131,7 @@ def fetch(url, query=None, expected=None, *, order="", window="", page=1, region
         html = body.decode("utf8", "replace")
         if re.search(r"<title[^>]*>[^<]*(?:安全验证|安全驗證|登录|登入|访问受限|captcha)", html, re.I):
             return dict(report, status="access_check")
-        report.update(parse(html, query, expected))
+        report.update(parse(html, query, expected, shop_id))
     except (OSError, subprocess.TimeoutExpired) as exc:
         report.update(status="curl_error", error=type(exc).__name__)
     except (KeyError, ValueError, TypeError, AttributeError, RecursionError):
@@ -179,6 +223,8 @@ def reject_title(title, model, specs):
 def price_flags(row):
     d = row.get("detail", {})
     flags = ["listing_price_conflict"] if row.get("listing_price_conflict") else []
+    if row.get("shop_id") and row["shop_id"] != d.get("shop_id"):
+        flags.append("shop_id_unverified")
     a, b = row.get("display_cny"), d.get("display_cny")
     if any(p and (p >= 99999 or p in (9999, 8888, 6666, 0.01)) for p in (a, b)):
         flags.append("possible_placeholder")
@@ -366,6 +412,7 @@ def outliers(samples):
 
 def summarize(rows, model, specs, market):
     used, shops, ids = [], set(), set()
+    shop_ids = set()
     for row in rows:
         flags = row["flags"]
         if not model or not specs or not any(c.isdigit() for c in model):
@@ -376,11 +423,13 @@ def summarize(rows, model, specs, market):
             continue
         d = row["detail"]
         shop = norm(d["shop"])
-        if row["id"] in ids or shop in shops:
+        if row["id"] in ids or shop in shops or d.get("shop_id") in shop_ids:
             flags.append("duplicate_id_or_shop")
             continue
         ids.add(row["id"])
         shops.add(shop)
+        if d.get("shop_id"):
+            shop_ids.add(d["shop_id"])
         used.append(dict(id=row["id"], shop=d["shop"], market=d["market"],
                          cny=d["display_cny"], url=row["url"]))
     values = [r["cny"] for r in used]
@@ -396,9 +445,77 @@ def summarize(rows, model, specs, market):
     return result
 
 
+def discover_shops(report, model, maximum):
+    """Follow one public shop hop from listings and up to two seed details."""
+    rows = {x["id"]: x for x in report["items"]}
+    seeds = {}
+    family = "小米手环" if BAND.fullmatch(model) else model
+    for row in rows.values():
+        title = norm(row["title"])
+        if family not in title or EXCLUDE.search(title) or re.search("膜|适用|底座|贴|充电|维修|外壳", title):
+            continue
+        seeds.setdefault(row.get("shop_id") or row["id"], row)
+    visits = []
+    report["shop_visits"] = visits
+    report["seed_shop_count"] = len(seeds)
+    report["initial_ids"] = len(rows)
+    visited = set()
+
+    def add(cards, origin):
+        added = 0
+        for card in cards:
+            if card["id"] in rows:
+                prior = rows[card["id"]]
+                if prior["display_cny"] != card["display_cny"]:
+                    prior["listing_price_conflict"] = True
+                continue
+            rows[card["id"]] = dict(card, discovered_from=origin)
+            added += 1
+        return added
+
+    for seed in seeds.values():
+        if len(visits) >= maximum:
+            break
+        sid = seed.get("shop_id")
+        visit = dict(seed_id=seed["id"], seed_url=seed["url"], shop_id=sid, via="listing")
+        visits.append(visit)
+        if len(visits) <= 2 or not sid:
+            time.sleep(1)
+            detail = fetch(seed["url"], expected=seed["id"])
+            seed["seed_detail"] = detail
+            visit["detail_status"] = detail["status"]
+            if detail["status"] not in ("detail", "unavailable", "redirect"):
+                report["collection_stop"] = detail["status"]
+                break
+            if detail["status"] == "detail":
+                if sid and detail.get("shop_id") and detail["shop_id"] != sid:
+                    visit["status"] = "shop_mismatch"
+                    continue
+                sid = detail.get("shop_id") or sid
+                visit.update(shop_id=sid, via="detail" if detail.get("shop_id") else "listing",
+                             link_present=detail.get("shop_link_present", False),
+                             related_count=len(detail.get("related", [])),
+                             related_new=add(detail.get("related", []), seed["url"]))
+        if not sid or sid in visited:
+            visit["status"] = "missing_or_duplicate_shop"
+            continue
+        visited.add(sid)
+        time.sleep(1)
+        store = fetch(shop_url(sid), shop_id=sid)
+        cards = store.pop("items", [])
+        visit.update(store, returned=len(cards), new_ids=add(cards, shop_url(sid)))
+        if store["status"] not in ("shop_cards", "empty_shop", "shop_unavailable", "redirect", "shop_mismatch"):
+            report["collection_stop"] = store["status"]
+            break
+    report["items"] = list(rows.values())
+    report["shop_new_ids"] = sum(v.get("new_ids", 0) for v in visits)
+    report["related_new_ids"] = sum(v.get("related_new", 0) for v in visits)
+    report["shop_rows"] = sum(v.get("returned", 0) for v in visits)
+
+
 def search(query, details, terms=(), *, quote_mode=False, model=None, specs=(),
            market="both", base=None, exact=False, all_details=False, expand=False, extras=(), windows=(), pages=1,
-           regional=False, no_filters=False):
+           regional=False, no_filters=False, shops=0, also_model=None):
     model, specs = plan(query, model, specs)
     report = (collect(query, model, specs, base, extras, windows, pages, regional, no_filters) if expand
               else fetch(product_url(query), query))
@@ -415,6 +532,23 @@ def search(query, details, terms=(), *, quote_mode=False, model=None, specs=(),
     report["filters"] = dict(model=model, specs=specs)
     if expand and not model:
         local.extend(query.split())
+    if shops and report["status"] == "cards" and not report.get("collection_stop"):
+        discover_shops(report, model, shops)
+    def evaluate(current, target):
+        return compare(current, target, specs, local, details, all_details, quote_mode, market)
+    if also_model:
+        other = dict(status=report["status"], items=[dict(r) for r in report["items"]],
+                     filters=dict(model=norm(also_model), specs=specs))
+    result = evaluate(report, model)
+    if also_model:
+        reason = result.get("collection_stop") or result.get("detail_stop")
+        if reason:
+            other["collection_stop"] = reason
+        result["comparison"] = evaluate(other, norm(also_model))
+    return result
+
+
+def compare(report, model, specs, local, details, all_details, quote_mode, market):
     if report["status"] == "cards":
         report["unfiltered_count"] = len(report["items"])
         if local:
@@ -436,7 +570,7 @@ def search(query, details, terms=(), *, quote_mode=False, model=None, specs=(),
         limit = 0
     for row in report["items"][:limit]:
         time.sleep(1)
-        detail = fetch(row["url"], expected=row["id"])
+        detail = row.get("seed_detail") or fetch(row["url"], expected=row["id"])
         row["detail"] = detail
         if detail["status"] != "detail":
             report["detail_stop"] = detail["status"]
@@ -451,6 +585,7 @@ def search(query, details, terms=(), *, quote_mode=False, model=None, specs=(),
                                for k in ("taobao", "tmall", "unknown")}
     if quote_mode:
         report["quote"] = summarize(report["items"], model, specs, market)
+        report["quote"]["partial"] = bool(report.get("collection_stop") or report.get("detail_stop"))
     return report
 
 
@@ -474,7 +609,19 @@ def main():
     parser.add_argument("--pages", type=int, choices=range(1, 6), default=1)
     parser.add_argument("--regional", action="store_true", help="Search official regional pages and both Chinese scripts")
     parser.add_argument("--no-filters", action="store_true", help="Use query-free product paths only")
+    parser.add_argument("--shops", type=int, choices=range(1, 25), metavar="1..24", default=None,
+                        help="Read public shops linked to the product family (no sort or window)")
+    parser.add_argument("--also-model", help="Compare a second Xiaomi Band model with the same spec")
     args = parser.parse_args()
+    if args.shops:
+        if not args.query or not plan(args.query, args.model, args.spec)[0]:
+            parser.error("--shops requires a query with a model or --model")
+        args.no_filters = True
+    if args.also_model:
+        if not args.shops or not BAND.fullmatch(norm(args.also_model)) or not BAND.fullmatch(plan(args.query, args.model, args.spec)[0]):
+            parser.error("--also-model requires --shops and two Xiaomi Band models")
+        if args.also_model not in args.extra:
+            args.extra.append(args.also_model)
     if args.no_filters and (args.window or args.pages > 1):
         parser.error("--no-filters cannot use --window or pagination")
     if args.regional or args.no_filters:
@@ -500,7 +647,7 @@ def main():
         result = search(args.query.strip(), args.details, args.contains, quote_mode=args.quote,
                         model=args.model, specs=args.spec, market=args.market, base=args.base,
                         exact=args.exact, expand=args.expand, extras=args.extra, windows=args.window,
-                        pages=args.pages, regional=args.regional, no_filters=args.no_filters,
+                        pages=args.pages, regional=args.regional, no_filters=args.no_filters, shops=args.shops, also_model=args.also_model,
                         all_details=args.all_details or (args.quote and not args.details))
     print(json.dumps(result, indent=2, ensure_ascii=False))
 
