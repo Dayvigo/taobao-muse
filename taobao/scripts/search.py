@@ -2,6 +2,8 @@
 import argparse
 import json
 import math
+from pathlib import Path
+import tempfile
 import statistics
 import unicodedata
 import re
@@ -29,10 +31,12 @@ def numeric_id(value):
     return str(value) if re.fullmatch(r"[1-9][0-9]{0,23}", str(value)) else None
 
 
-def shop_url(ident):
+def shop_url(ident, page=1):
     if not numeric_id(ident):
         raise ValueError("invalid shop ID")
-    return ROOT + "/dianpu/" + str(ident) + ".htm"
+    if page not in range(1, 9):
+        raise ValueError("invalid shop page")
+    return ROOT + "/dianpu/" + str(ident) + ".htm" + (f"?page={page}" if page > 1 else "")
 
 
 def cards_from_rows(rows, shop_id=None, shop_name=None):
@@ -69,7 +73,7 @@ def parse(html, query=None, expected=None, shop_id=None):
             return {"status": "shop_unavailable"}
         items = cards_from_rows(listing.get("itemList") or [], shop_id, name)
         return dict(status="shop_cards" if items else "empty_shop", items=items,
-                    shop_id=shop_id, shop=name, total_pages=(listing.get("page") or {}).get("totalPages"))
+                    shop_id=shop_id, shop=name, page_no=(listing.get("page") or {}).get("pageNo"), total_pages=(listing.get("page") or {}).get("totalPages"))
     if query is None:
         modules = state["pdp-pc"]["data"]["httpData"]
         data = modules["normalItemResponse"]
@@ -86,7 +90,7 @@ def parse(html, query=None, expected=None, shop_id=None):
         for key in ("itemListModuleResponse", "relatedItemModuleResponse", "recommendItemModuleResponse"):
             related.extend(cards_from_rows((modules.get(key) or {}).get("itemList") or []))
         return dict(status="detail", id=ident, title=item.get("title"),
-                    shop_id=sid, shop_url=shop_url(sid) if sid else None,
+                    skus=sku_prices(data), shop_id=sid, shop_url=shop_url(sid) if sid else None,
                     shop_link_present=bool(sid and shop_url(sid) in html),
                     related=[x for x in related if x["id"] != ident],
                     location=item.get("location"), shop=(data.get("seller") or {}).get("shopName"),
@@ -109,7 +113,7 @@ def fetch(url, query=None, expected=None, *, shop_id=None, order="", window="", 
     if query is not None:
         report.update(query=query, items=[])
     if shop_id is not None:
-        valid = query is None and numeric_id(shop_id) and url == shop_url(shop_id)
+        valid = query is None and numeric_id(shop_id) and url == shop_url(shop_id, page)
     else:
         valid = ITEM.fullmatch(url) if query is None else url == listing_url(query, order, window, page, region)
     if not valid:
@@ -445,7 +449,74 @@ def summarize(rows, model, specs, market):
     return result
 
 
-def discover_shops(report, model, maximum):
+def read_ids(path):
+    groups = {"matched": [], "pending": [], "visited": []}
+    if path and path.exists():
+        data = json.loads(path.read_text(encoding="utf-8-sig"))
+        if not isinstance(data, dict) or set(data) != set(groups):
+            raise ValueError("Expected matched, pending and visited arrays")
+        seen = set()
+        for group in groups:
+            if not isinstance(data[group], list):
+                raise ValueError("Invalid shop list")
+            for sid in data[group]:
+                if not isinstance(sid, str) or not numeric_id(sid) or sid in seen:
+                    raise ValueError("Invalid or duplicate shop ID")
+                seen.add(sid)
+                groups[group].append(sid)
+    return groups
+
+
+def save_ids(path, groups, report):
+    matched = list(groups["matched"])
+    for branch in (report, report.get("comparison", {})):
+        for row in branch.get("items", []):
+            sid = row.get("detail", {}).get("shop_id")
+            if sid and not row.get("flags") and sid not in matched:
+                matched.append(sid)
+    visited = list(groups["visited"])
+    for visit in report.get("shop_visits", []):
+        sid = visit.get("shop_id")
+        if sid and visit.get("status") in ("shop_cards", "empty_shop"):
+            visited = [x for x in visited if x != sid] + [sid]
+    pending = list(dict.fromkeys(groups["pending"] + report.get("discovered_shop_ids", [])))
+    pending = [x for x in pending if x not in matched and x not in visited]
+    visited = [x for x in visited if x not in matched]
+    data = dict(matched=matched, pending=pending, visited=visited)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(mode="w", encoding="utf8", dir=path.parent, delete=False) as file:
+        json.dump(data, file, indent=2)
+    Path(file.name).replace(path)
+    report["id_counts"] = {k: len(v) for k, v in data.items()}
+
+
+def sku_prices(data):
+    """Require a named SKU and its own unambiguous yuan price. Never read reviews."""
+    found = {}
+    for obj in (data, data.get("item") or {}, data.get("skuBase") or {}):
+        if not isinstance(obj, dict):
+            continue
+        for sku in obj.get("skuList") or obj.get("skus") or []:
+            if not isinstance(sku, dict):
+                continue
+            sid = numeric_id(sku.get("skuId"))
+            label = sku.get("skuName") or sku.get("name")
+            amount = price(sku.get("priceYuan")) or price(sku.get("promotionPriceYuan"))
+            if not amount and sku.get("currency") == "CNY":
+                amount = price(sku.get("price"))
+            if sid and isinstance(label, str) and label.strip() and amount:
+                found[sid] = dict(id=sid, title=label, display_cny=amount)
+    return list(found.values())
+
+
+def choose_sku(detail, model, specs):
+    candidates = [x for x in detail.get("skus", []) if not reject_title(x["title"], model, specs)]
+    if len(candidates) != 1:
+        return None
+    return candidates[0]
+
+
+def discover_shops(report, model, maximum, groups=None, shop_pages=1, other=None, specs=(), limit=0, local=()):
     """Follow one public shop hop from listings and up to two seed details."""
     rows = {x["id"]: x for x in report["items"]}
     seeds = {}
@@ -455,7 +526,17 @@ def discover_shops(report, model, maximum):
         if family not in title or EXCLUDE.search(title) or re.search("膜|适用|底座|贴|充电|维修|外壳", title):
             continue
         seeds.setdefault(row.get("shop_id") or row["id"], row)
+    groups = groups or read_ids(None)
+    known = {sid for ids in groups.values() for sid in ids}
+    report["discovered_shop_ids"] = [k for k, row in seeds.items() if row.get("shop_id")]
+    targets = [model] + ([norm(other)] if other else [])
+    def affinity(k):
+        t = norm(seeds[k]["title"])
+        return (not any(m in t for m in targets), "nfc" not in t)
+    fresh = sorted((sid for sid in seeds if sid not in known), key=affinity)
+    queue = groups["matched"] + groups["pending"] + fresh + groups["visited"]
     visits = []
+    page_supported = True
     report["shop_visits"] = visits
     report["seed_shop_count"] = len(seeds)
     report["initial_ids"] = len(rows)
@@ -473,13 +554,41 @@ def discover_shops(report, model, maximum):
             added += 1
         return added
 
-    for seed in seeds.values():
+    # Verify strong candidates before the next store. Never make more
+    # requests after a challenge. This cache exists only within this call.
+    checked = {target: 0 for target in targets}
+    def verify_now(sid):
+        if not limit:
+            return
+        for row in rows.values():
+            if row.get("shop_id") != sid or "verified_detail" in row:
+                continue
+            if not all(norm(word) in norm(row["title"]) for word in local):
+                continue
+            for target in checked:
+                if checked[target] >= limit or reject_title(row["title"], target, specs):
+                    continue
+                if not row.get("seed_detail"):
+                    time.sleep(1)
+                detail = row.get("seed_detail") or fetch(row["url"], expected=row["id"])
+                row["verified_detail"] = detail
+                checked[target] += 1
+                if detail["status"] != "detail":
+                    report["collection_stop"] = detail["status"]
+                    return
+                break
+
+    for key in queue:
         if len(visits) >= maximum:
             break
-        sid = seed.get("shop_id")
-        visit = dict(seed_id=seed["id"], seed_url=seed["url"], shop_id=sid, via="listing")
+        seed = seeds.get(key)
+        sid = seed.get("shop_id") if seed else key
+        source = next((k for k, ids in groups.items() if key in ids), "new")
+        visit = dict(shop_id=sid, priority=source, via="saved_id" if not seed else "listing")
+        if seed:
+            visit.update(seed_id=seed["id"], seed_url=seed["url"])
         visits.append(visit)
-        if len(visits) <= 2 or not sid:
+        if seed and (len(visits) <= 2 or not sid):
             time.sleep(1)
             detail = fetch(seed["url"], expected=seed["id"])
             seed["seed_detail"] = detail
@@ -507,6 +616,37 @@ def discover_shops(report, model, maximum):
         if store["status"] not in ("shop_cards", "empty_shop", "shop_unavailable", "redirect", "shop_mismatch"):
             report["collection_stop"] = store["status"]
             break
+        verify_now(sid)
+        if report.get("collection_stop"):
+            break
+        if page_supported and store["status"] == "shop_cards" and shop_pages > 1:
+            seen_ids = {x["id"] for x in cards}
+            visit["next_pages"] = []
+            for number in range(2, min(shop_pages, store.get("total_pages") or 1) + 1):
+                time.sleep(1)
+                url = shop_url(sid, number)
+                more = fetch(url, shop_id=sid, page=number)
+                batch = more.pop("items", [])
+                more.update(requested_page=number, returned=len(batch), new_ids=0)
+                visit["next_pages"].append(more)
+                if more["status"] != "shop_cards":
+                    if more["status"] not in ("redirect", "empty_shop", "shop_unavailable"):
+                        report["collection_stop"] = more["status"]
+                    break
+                if more.get("page_no") != number or not any(x["id"] not in seen_ids for x in batch):
+                    more["status"] = "page_not_confirmed"
+                    page_supported = False
+                    report["shop_paging_stop"] = more["status"]
+                    break
+                seen_ids.update(x["id"] for x in batch)
+                more["new_ids"] = add(batch, url)
+                visit["returned"] += len(batch)
+                visit["new_ids"] += more["new_ids"]
+                verify_now(sid)
+                if report.get("collection_stop"):
+                    break
+            if report.get("collection_stop"):
+                break
     report["items"] = list(rows.values())
     report["shop_new_ids"] = sum(v.get("new_ids", 0) for v in visits)
     report["related_new_ids"] = sum(v.get("related_new", 0) for v in visits)
@@ -515,7 +655,7 @@ def discover_shops(report, model, maximum):
 
 def search(query, details, terms=(), *, quote_mode=False, model=None, specs=(),
            market="both", base=None, exact=False, all_details=False, expand=False, extras=(), windows=(), pages=1,
-           regional=False, no_filters=False, shops=0, also_model=None):
+           regional=False, no_filters=False, shops=0, also_model=None, groups=None, shop_pages=1):
     model, specs = plan(query, model, specs)
     report = (collect(query, model, specs, base, extras, windows, pages, regional, no_filters) if expand
               else fetch(product_url(query), query))
@@ -533,9 +673,10 @@ def search(query, details, terms=(), *, quote_mode=False, model=None, specs=(),
     if expand and not model:
         local.extend(query.split())
     if shops and report["status"] == "cards" and not report.get("collection_stop"):
-        discover_shops(report, model, shops)
+        discover_shops(report, model, shops, groups, shop_pages, also_model, specs,
+                       20 if all_details else details, local)
     def evaluate(current, target):
-        return compare(current, target, specs, local, details, all_details, quote_mode, market)
+        return compare(current, target, specs, local, details, all_details, quote_mode, market, bool(shops))
     if also_model:
         other = dict(status=report["status"], items=[dict(r) for r in report["items"]],
                      filters=dict(model=norm(also_model), specs=specs))
@@ -548,7 +689,8 @@ def search(query, details, terms=(), *, quote_mode=False, model=None, specs=(),
     return result
 
 
-def compare(report, model, specs, local, details, all_details, quote_mode, market):
+def compare(report, model, specs, local, details, all_details, quote_mode, market, check_skus=False):
+    review = []
     if report["status"] == "cards":
         report["unfiltered_count"] = len(report["items"])
         if local:
@@ -558,6 +700,12 @@ def compare(report, model, specs, local, details, all_details, quote_mode, marke
             reason = reject_title(r["title"], model, specs) if model or specs else None
             if not all(norm(t) in norm(r["title"]) for t in local):
                 reason = "contains_mismatch"
+            if check_skus and specs and reason in ("ambiguous_model", "spec_mismatch", "variant"):
+                title = norm(r["title"])
+                if (model in title and not EXCLUDE.search(title)
+                        and (not BAND.fullmatch(model) or {x.group() for x in BAND.finditer(title)} == {model})
+                        and not re.search("适用|膜|底座|保护|充电", title)):
+                    review.append(dict(r, needs_sku=True, original_reason=reason))
             if reason:
                 excluded.append(dict(id=r["id"], title=r["title"], reason=reason))
             else:
@@ -568,19 +716,44 @@ def compare(report, model, specs, local, details, all_details, quote_mode, marke
     limit = 20 if all_details else details
     if report.get("collection_stop") not in (None, "source_limit"):
         limit = 0
-    for row in report["items"][:limit]:
-        time.sleep(1)
-        detail = row.get("seed_detail") or fetch(row["url"], expected=row["id"])
+    if check_skus:
+        report["sku_checks"] = []
+    verified = [r for r in report["items"] if "verified_detail" in r]
+    pending = [r for r in report["items"] if "verified_detail" not in r]
+    room = max(0, limit - len(report["items"]))
+    for row in verified + pending[:max(0, limit-len(verified))] + review[:min(5, room)]:
+        detail = row.pop("verified_detail", None) or row.get("seed_detail")
+        if detail is None:
+            time.sleep(1)
+            detail = fetch(row["url"], expected=row["id"])
         row["detail"] = detail
         if detail["status"] != "detail":
             report["detail_stop"] = detail["status"]
             break
+        if row.get("needs_sku"):
+            sku = choose_sku(detail, model, specs)
+            report["sku_checks"].append(dict(id=row["id"], url=row["url"], title=row["title"],
+                                              priced_skus=len(detail.get("skus", [])), selected=sku))
+            if not sku:
+                continue
+            row["selected_sku"] = sku
+            report["items"].append(row)
+            report["excluded"] = [x for x in report["excluded"] if x["id"] != row["id"]]
+            report["status"] = "cards"
         row["market"] = detail["market"]
         a, b = row["display_cny"], detail["display_cny"]
         if a and b and detail["range_price"] is False:
             row["price_match"] = a == b
     for row in report["items"]:
         row["flags"] = price_flags(row)
+        if row.get("selected_sku") and row["selected_sku"]["display_cny"] != row["display_cny"]:
+            row["flags"].append("sku_price_mismatch")
+        if row.get("detail", {}).get("skus") and specs and not row.get("selected_sku"):
+            sku = choose_sku(row["detail"], model, specs)
+            if not sku or sku["display_cny"] != row["display_cny"]:
+                row["flags"].append("sku_unverified")
+            else:
+                row["selected_sku"] = sku
     report["market_counts"] = {k: sum(r.get("market") == k for r in report["items"])
                                for k in ("taobao", "tmall", "unknown")}
     if quote_mode:
@@ -612,7 +785,17 @@ def main():
     parser.add_argument("--shops", type=int, choices=range(1, 25), metavar="1..24", default=None,
                         help="Read public shops linked to the product family (no sort or window)")
     parser.add_argument("--also-model", help="Compare a second Xiaomi Band model with the same spec")
+    parser.add_argument("--shop-book", type=Path, help="Local JSON file containing only grouped shop IDs")
+    parser.add_argument("--shop-pages", choices=range(1, 9), type=int, default=1)
     args = parser.parse_args()
+    if (args.shop_book or args.shop_pages > 1) and not args.shops:
+        parser.error("Use --shops with --shop-book or --shop-pages")
+    if args.shop_book and (args.shop_book.is_symlink() or args.shop_book.suffix.lower() != ".json"):
+        parser.error("Specify a regular shop ID JSON file")
+    try:
+        groups = read_ids(args.shop_book)
+    except (ValueError, OSError) as exc:
+        parser.error(str(exc))
     if args.shops:
         if not args.query or not plan(args.query, args.model, args.spec)[0]:
             parser.error("--shops requires a query with a model or --model")
@@ -648,7 +831,10 @@ def main():
                         model=args.model, specs=args.spec, market=args.market, base=args.base,
                         exact=args.exact, expand=args.expand, extras=args.extra, windows=args.window,
                         pages=args.pages, regional=args.regional, no_filters=args.no_filters, shops=args.shops, also_model=args.also_model,
+                        groups=groups, shop_pages=args.shop_pages,
                         all_details=args.all_details or (args.quote and not args.details))
+    if args.shop_book and "shop_visits" in result:
+        save_ids(args.shop_book, groups, result)
     print(json.dumps(result, indent=2, ensure_ascii=False))
 
 

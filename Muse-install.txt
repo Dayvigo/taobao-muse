@@ -1,18 +1,20 @@
-Taobao単体スキルを更新し、Muse VMで店舗経由の旧型番検索を実証して。
+Taobao単体スキルを最新版に更新し、店舗IDだけを引き継いで価格を毎回取得できるか、Muse VMで実証して。
 
 https://raw.githubusercontent.com/Dayvigo/taobao-muse/main/taobao.zip
 
-一時ディレクトリで内容を確認し、~/workspace/custom-skills/taobao/ を更新。他のスキルは変更しないで。SKILL.mdを読み、同じディレクトリで次の1コマンドを実行して。
+一時ディレクトリに展開して内容を確認し、~/workspace/custom-skills/taobao/ を更新。SKILL.mdを読んでから、そのディレクトリで作業して。他のスキルは変更しないで。
 
-python3 -B scripts/search.py "小米手环10 NFC" --shops 12 --also-model "小米手环9" --quote --extra "小米手环11" --extra "小米手环10正品" > band-shops.json
+初回のみ添付の band-shop-ids.json を ~/workspace/band-shop-ids.json に置いて。すでに同ファイルがある場合は上書きせず、内容が matched、pending、visited の店舗ID配列だけであることを確認して使用。添付も既存ファイルもなければ、初回は空から開始したことを明記して。
 
-今回の検証は world.taobao.com の公開商品一覧・商品詳細・店舗ページだけ。TLS検証を有効にし、ログイン、ブラウザ、APIキー、外部サービス、検索抜粋、過去の取得結果は使わない。sort、priceRange、ページ指定が使われていないことも確認。認証・アクセス検証・通信制限が出たら停止し、再実行しないで。
+python3 -B scripts/search.py "小米手环10 NFC" --shops 15 --shop-pages 2 --shop-book ~/workspace/band-shop-ids.json --also-model "小米手环9" --quote --extra "小米手环11" --extra "小米手环10正品" > band-live.json
 
-次を日本語で報告し、band-shops.json を添付して。
-・検索語、検索一覧の初出ID数、店舗候補数、訪問成功数、店舗名と公式URL
-・shop_visits の via、detail_status、link_present、related_count、各店舗の returned と new_ids
-・shop_rows、shop_new_ids、related_new_ids、統合後件数
-・10 NFC は quote、9 NFC は comparison.quote を使い、機種別に型番・仕様の除外理由、詳細成功数、採用店舗・市場・公式URLとCNY価格を報告
-・Pro、標準版、複数仕様、中古品、付属品を混ぜていないか確認
-・3店舗以上なら中央値を主に範囲と平均を補足。5店舗以上なら外れ値分析も併記。3店舗未満は相場算出不可
-・collection_stop、detail_stop、partial があれば部分結果と明記。取得範囲内で見つからないことと、出品ゼロを区別して。
+world.taobao.comの公式公開ページだけを使い、sort、priceRange、検索一覧のページ指定は禁止。店舗の2ページ目は検証してよい。TLS検証は有効のまま。ログイン、ブラウザ、APIキー、外部カタログ、検索抜粋、過去の価格・商品情報は使わない。認証・アクセス検証・通信制限で停止した場合は再実行せず、その時点の結果を報告して。
+
+・shop_visits の priority 別の試行数と成功数、過去の実績店と未訪問店を優先できたか
+・店舗の next_pages で要求番号と応答番号、新規ID数、shop_paging_stop
+・sku_checks の確認数、実際に価格付きSKUが返った件数。レビューのskuInfoは使わない
+・10 NFCはquote、9 NFCはcomparison.quoteを確認。採用店舗、商品名、公式URL、一覧と詳細の価格、除外理由、partial と停止理由
+・同一仕様3店舗以上のみ中央値中心に集計。5店舗未満では外れ値の自動除外をしない。タイトル判定とSKU照合を区別する
+・更新後のIDファイルに価格、商品ID、URLが含まれていないことを確認
+
+band-live.json と更新後の band-shop-ids.json を別々に添付して。
