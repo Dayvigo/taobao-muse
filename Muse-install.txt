@@ -1,0 +1,1 @@
+https://raw.githubusercontent.com/Dayvigo/taobao-muse/main/taobao.zip を取得し、内容を確認してから taobao フォルダを ~/workspace/custom-skills/taobao/ に導入してください。既存の別スキルは削除しないでください。SKILL.md を読み、同じディレクトリで python3 -B scripts/search.py "小米手环" --details 3 を実行してください。淘宝公式のみで一覧件数、詳細のID照合、市場区分、表示価格と不一致、失敗時の status を報告してください。
