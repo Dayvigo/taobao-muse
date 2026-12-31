@@ -11,6 +11,9 @@ from datetime import datetime, timezone
 from urllib.parse import quote
 
 ROOT = "https://world.taobao.com"
+REGIONS = ("world", "my", "sg", "vn", "mo", "jp", "au", "kr", "th", "nz", "ca", "ph", "kh")
+TRAD = "環羅無線標準裝帶電機鍵盤體舊適護殼聯動軸藍錶"
+SIMPLE = "环罗无线标准装带电机键盘体旧适护壳联动轴蓝表"
 ITEM = re.compile(r"https://world\.taobao\.com/item/[A-Za-z0-9_=-]{4,180}\.htm")
 
 
@@ -43,7 +46,7 @@ def parse(html, query=None, expected=None):
                     range_price=p.get("hasRangePrice"), original_cny=price(p.get("originalPrice")),
                     display_cny=price(p.get("promotionPrice")) or price(p.get("originalPrice")))
     data = state["taglist-pc"]["data"]
-    if data["pageData"]["keyword"] != query:
+    if norm(data["pageData"]["keyword"]) != norm(query):
         return {"status": "keyword_mismatch"}
     rows = data["httpData"]["itemListModuleResponse"]["itemList"]
     items = {}
@@ -61,11 +64,11 @@ def parse(html, query=None, expected=None):
                 sort=data["pageData"].get("sort"), price_window=data["pageData"].get("priceRange"))
 
 
-def fetch(url, query=None, expected=None, *, order="", window="", page=1):
+def fetch(url, query=None, expected=None, *, order="", window="", page=1, region="world"):
     report = dict(url=url, checked_utc=datetime.now(timezone.utc).isoformat())
     if query is not None:
         report.update(query=query, items=[])
-    if not (ITEM.fullmatch(url) if query is None else url == listing_url(query, order, window, page)):
+    if not (ITEM.fullmatch(url) if query is None else url == listing_url(query, order, window, page, region)):
         return dict(report, status="invalid_url")
     try:
         proc = subprocess.run(["curl", "-q", "-sS", "--compressed", "--max-time", "25",
@@ -92,13 +95,16 @@ def fetch(url, query=None, expected=None, *, order="", window="", page=1):
     return report
 
 
-def product_url(query):
-    return ROOT + "/product/" + quote(query, safe="") + ".htm"
+def product_url(query, region="world"):
+    if region not in REGIONS:
+        raise ValueError("unlisted region")
+    root = ROOT if region == "world" else f"https://{region}.world.taobao.com"
+    return root + "/product/" + quote(query, safe="") + ".htm"
 
 
 def norm(value):
     value = unicodedata.normalize("NFKC", value).casefold()
-    value = value.translate(str.maketrans("環羅無線標準裝帶電機鍵盤體舊適護殼聯動軸藍", "环罗无线标准装带电机键盘体旧适护壳联动轴蓝"))
+    value = value.translate(str.maketrans(TRAD, SIMPLE))
     return re.sub(r"\s+", "", value.replace("滑鼠", "鼠标").replace("錶", "表"))
 
 
@@ -195,7 +201,7 @@ def price_flags(row):
 SORTS = ("sales-des", "price-asc", "price-des", "credit-des")
 
 
-def listing_url(query, order="", window="", page=1):
+def listing_url(query, order="", window="", page=1, region="world"):
     params = []
     if window:
         if not re.fullmatch(r"[0-9]{1,7}-[0-9]{1,7}", window):
@@ -209,31 +215,76 @@ def listing_url(query, order="", window="", page=1):
         if page not in range(2, 6):
             raise ValueError("invalid page")
         params.append("page=" + str(page))
-    return product_url(query) + ("?" + "&".join(params) if params else "")
+    return product_url(query, region) + ("?" + "&".join(params) if params else "")
 
 
-def collect(query, model, specs, base, extras, windows, pages):
+def spellings(term):
+    # Small deterministic dictionary for the supported product terms.
+    simple = term.translate(str.maketrans(TRAD, SIMPLE)).replace("滑鼠", "鼠标")
+    traditional = simple.translate(str.maketrans(SIMPLE, TRAD)).replace("鼠標", "滑鼠")
+    return list(dict.fromkeys([simple, traditional]))
+
+
+def regional_routes(key, specs):
+    joined = key + "".join(specs)
+    targets = [key, joined, joined + "版"] if specs else [key]
+    for i, term in enumerate(targets):
+        forms = spellings(term)
+        for form in forms:
+            yield form, "", "", "world", "script"
+        # Rotate the first regional host so identical results do not always
+        # prevent the same countries from being sampled.
+        group = REGIONS[1:]
+        offset = (4 * i) % len(group)
+        for j, region in enumerate(group[offset:] + group[:offset]):
+            yield forms[j % len(forms)], "", "", region, "region:" + term
+    if BAND.fullmatch(key):
+        number = key.removeprefix("小米手环")
+        for phrase in ("小米智能手环" + number, key + "正品", "手环" + number + "nfc",
+                       "小米手环nfc", "小米手环nfc版", key + "代"):
+            if "nfc" in phrase and "nfc" not in specs:
+                continue
+            for form in spellings(phrase):
+                yield form, "", "", "world", "script"
+
+
+def collect(query, model, specs, base, extras, windows, pages, regional=False, no_filters=False):
     key = model or norm(query)
     variants = [query, base, key, norm(query), key + "".join(specs), *extras]
     if BAND.fullmatch(key):
         variants += [key + "".join(specs) + "版", "小米手环"]
-    routes = [(q, "", "") for q in variants if q and len(q) <= 120]
-    routes += [(key, order, "") for order in SORTS[1:]]
-    routes += [(key, order, w) for w in windows for order in SORTS[:3]]
-    sources, rows = [], {}
+    routes = [(q, "", "", "world", "keyword") for q in variants if q and len(q) <= 120]
+    if not no_filters:
+        routes += [(key, order, "", "world", "sort") for order in SORTS[1:]]
+        routes += [(key, order, w, "world", "window") for w in windows for order in SORTS[:3]]
+    if regional:
+        for term in (query, *extras):
+            routes.extend((form, "", "", "world", "script") for form in spellings(term))
+        routes.extend(regional_routes(key, specs))
+    sources, rows, fingerprints, streaks = [], {}, {}, {}
+    skipped, visited = {}, set()
     stop = None
     paging = pages
-    for q, order, window in dict.fromkeys(routes):
+    for q, order, window, region, group in routes:
+        route = (q, order, window, region)
+        if route in visited or len(q) > 120:
+            continue
+        visited.add(route)
+        adaptive = group in ("sort", "window") or group.startswith("region:")
+        if adaptive and streaks.get(group, 0) >= 2:
+            skipped[group] = skipped.get(group, 0) + 1
+            continue
         for number in range(1, paging + 1):
-            if len(sources) >= 32:
+            if len(sources) >= (48 if regional else 32):
                 stop = "source_limit"
                 break
             if sources:
                 time.sleep(1)
-            url = listing_url(q, order, window, number)
-            result = fetch(url, q, order=order, window=window, page=number)
+            url = listing_url(q, order, window, number, region)
+            result = fetch(url, q, order=order, window=window, page=number, region=region)
             entry = {k: v for k, v in result.items() if k != "items"}
-            entry.update(requested_page=number, requested_sort=order, requested_window=window,
+            entry.update(region=region, group=group, requested_page=number,
+                         requested_sort=order, requested_window=window,
                          returned=len(result["items"]), new_ids=0, accepted=0)
             sources.append(entry)
             if result["status"] in ("redirect", "keyword_mismatch", "no_results"):
@@ -241,10 +292,21 @@ def collect(query, model, specs, base, extras, windows, pages):
             if result["status"] != "cards":
                 stop = result["status"]
                 break
+            ids = tuple(row["id"] for row in result["items"])
+            first = fingerprints.setdefault(ids, len(sources)-1)
+            duplicate = first != len(sources)-1
+            entry["same_order_as"] = first if duplicate else None
+            entry["parameters_match"] = ((not order or result.get("sort") == order)
+                                         and (not window or result.get("price_window") == window)
+                                         and (number == 1 or result.get("page_no") == number))
             if number > 1 and result.get("page_no") != number:
                 entry["status"] = "page_not_confirmed"
                 paging = 1
                 break
+            if adaptive:
+                previous, count = streaks.get((group, "ids")), streaks.get(group, 0)
+                streaks[group] = (count + 1 if previous == ids else 1) if duplicate else 0
+                streaks[group, "ids"] = ids
             for row in result["items"]:
                 ident = row["id"]
                 if ident not in rows:
@@ -259,7 +321,15 @@ def collect(query, model, specs, base, extras, windows, pages):
                 break
         if stop:
             break
-    report = dict(query=query, sources=sources, items=list(rows.values()),
+    per_region = {}
+    for entry in sources:
+        counts = per_region.setdefault(entry["region"], dict(requests=0, cards=0, new_ids=0))
+        counts["requests"] += 1
+        counts["cards"] += entry["accepted"]
+        counts["new_ids"] += entry["new_ids"]
+    report = dict(query=query, sources=sources, items=list(rows.values()), region_counts=per_region,
+                  regional=regional, no_filters=no_filters, skipped_repeats=skipped,
+                  parameter_mismatches=sum(e.get("parameters_match") is False for e in sources),
                   status="cards" if rows else (stop or "no_confirmed_list"),
                   duplicates=sum(e["accepted"] for e in sources) - len(rows))
     if stop:
@@ -327,9 +397,10 @@ def summarize(rows, model, specs, market):
 
 
 def search(query, details, terms=(), *, quote_mode=False, model=None, specs=(),
-           market="both", base=None, exact=False, all_details=False, expand=False, extras=(), windows=(), pages=1):
+           market="both", base=None, exact=False, all_details=False, expand=False, extras=(), windows=(), pages=1,
+           regional=False, no_filters=False):
     model, specs = plan(query, model, specs)
-    report = (collect(query, model, specs, base, extras, windows, pages) if expand
+    report = (collect(query, model, specs, base, extras, windows, pages, regional, no_filters) if expand
               else fetch(product_url(query), query))
     alt = alternate(query, model, base)
     local = list(terms)
@@ -401,7 +472,13 @@ def main():
     parser.add_argument("--extra", action="append", default=[], help="Extra search term (up to 5)")
     parser.add_argument("--window", action="append", default=[], help="Price discovery hint LOW-HIGH in CNY (up to 5)")
     parser.add_argument("--pages", type=int, choices=range(1, 6), default=1)
+    parser.add_argument("--regional", action="store_true", help="Search official regional pages and both Chinese scripts")
+    parser.add_argument("--no-filters", action="store_true", help="Use query-free product paths only")
     args = parser.parse_args()
+    if args.no_filters and (args.window or args.pages > 1):
+        parser.error("--no-filters cannot use --window or pagination")
+    if args.regional or args.no_filters:
+        args.expand = True
     if len(args.extra) > 5 or len(args.window) > 5:
         parser.error("Use up to 5 extra terms and 5 price windows")
     for w in args.window:
@@ -423,7 +500,8 @@ def main():
         result = search(args.query.strip(), args.details, args.contains, quote_mode=args.quote,
                         model=args.model, specs=args.spec, market=args.market, base=args.base,
                         exact=args.exact, expand=args.expand, extras=args.extra, windows=args.window,
-                        pages=args.pages, all_details=args.all_details or (args.quote and not args.details))
+                        pages=args.pages, regional=args.regional, no_filters=args.no_filters,
+                        all_details=args.all_details or (args.quote and not args.details))
     print(json.dumps(result, indent=2, ensure_ascii=False))
 
 

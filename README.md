@@ -30,6 +30,22 @@ python3 -B scripts/search.py "机械键盘" --all-details
 - 3店舗以上で quote.status が ok となり、中央値・最小値・最大値・平均値を人民元で返します。最高値が最安値の3倍以上なら wide_spread が true になります。条件不足は target_incomplete、件数不足は insufficient_samples とし、相場値を返しません。
 - タイトルの一致を使った推定です。表記ゆれ、付属品、複数モデルを完全には識別できません。指定していない色や容量、選択後のSKU価格、送料、在庫、成約額は未確認です。samples の公式リンクを確認してください。
 
+## 地域別の公開一覧を横断する
+
+~~~sh
+python3 -B scripts/search.py "小米手环10 NFC" --quote --regional --no-filters
+python3 -B scripts/search.py "小米手环9 NFC" --quote --regional --no-filters
+~~~
+
+--regional は拡張検索を有効にし、淘宝公式ページの alternate リンクにある12地域（my、sg、vn、mo、jp、au、kr、th、nz、ca、ph、kh）の world.taobao.com サブドメインと通常版を対象にします。起点は検索語ごとに変え、同じ商品の並びが繰り返されたら残りの地域へのリクエストを省きます。地域ごとの品ぞろえが異なる保証はありません。検索語は対応する簡体字・繁体字の両方を試します。変換は商品名に多い文字の小辞書で、辞書外の別名は --extra で追加できます。
+
+--no-filters は一覧の並び替え・価格帯・ページ指定を送らず、キーワードを含む公開パスだけで取得します。--window や --pages 2 以上との併用はできません。どの地域からでも商品IDで統合し、詳細は world.taobao.com で照合します。比較には Yuan の価格欄を使い、現地通貨の換算額は使いません。
+
+- region_counts は地域ごとのリクエスト数、読み込んだ延べ商品数、初出ID数を示します。初出ID数は検索順に依存します。
+- sources の parameters_match は要求した並び順・価格帯・ページ番号と応答メタデータの一致を示します。実際の効果は new_ids と same_order_as（同じID列を初めて返した配列位置）で確認します。parameter_mismatches に不一致の数が出ます。
+- 並び替え、価格帯、同じ検索語の地域巡回を別々に扱います。既出の同じID列を2回続けて受け取るとその組の残りを省き、skipped_repeats に記録します。別の語の検索は続けます。早期停止で未確認地域が残る場合があります。
+- 地域別検索は一覧最大48要求、詳細最大20件です。公式ページに地域差や転送があるため、3店舗未満なら参考相場を算出しません。
+
 ## 旧型番の拡張検索
 
 ~~~sh
@@ -42,7 +58,7 @@ python3 -B scripts/search.py "小米手环10 NFC" --quote --expand --pages 2 --w
 
 --pages は1〜5、既定1。2ページ目以降は公式の応答内の pageNo が一致した場合だけ採用します。検証時は2を指定しても1が返ったため、page_not_confirmed と記録して以降のページ送りを中止しました。並び替えと別キーワードの処理は続きます。--extra、--window、--pages 2 以上は拡張検索を有効にします。--exact との併用はできません。
 
-一覧は最大32リクエスト、詳細は最大20件です。sources の requested_sort と sort、requested_page と page_no で実際の応答を確認できます。accepted は重複を含む読み込み数、new_ids は新規ID数、duplicates は統合した重複数、unfiltered_count は統合後の候補数です。source_indexes は sources の0始まりの位置です。collection_stop または detail_stop があれば部分結果です。
+通常の拡張検索の一覧は最大32リクエスト、詳細は最大20件です。sources の requested_sort と sort、requested_page と page_no で実際の応答を確認できます。accepted は重複を含む読み込み数、new_ids は新規ID数、duplicates は統合した重複数、unfiltered_count は統合後の候補数です。source_indexes は sources の0始まりの位置です。collection_stop または detail_stop があれば部分結果です。
 
 ## 中央値と外れ値
 
