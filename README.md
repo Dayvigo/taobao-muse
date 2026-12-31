@@ -14,11 +14,25 @@ python3 -B scripts/search.py "小米手环" --contains NFC --details 3
 python3 -B scripts/search.py --detail "URL"
 ~~~
 
-## 取得範囲
+## 同一型番・指定仕様の参考相場
 
-公式が用意したキーワード別ページの初期表示分を読み取ります。通常の全文検索とは範囲が異なり、複合語で redirect が返る場合があります。--contains は取得済みタイトルに対する部分一致で、複数指定すると全条件を適用します。簡体字と繁体字は区別します。
+~~~sh
+python3 -B scripts/search.py "罗技m170" --model "罗技M170" --spec "无线鼠标" --quote
+python3 -B scripts/search.py "小米手环10 NFC" --quote
+python3 -B scripts/search.py "小米手环" --model "小米手环10Pro" --spec NFC --quote --market taobao
+python3 -B scripts/search.py "机械键盘" --all-details
+~~~
 
---details は絞り込み後の先頭から0〜20件を商品IDで照合します。詳細取得が失敗したら以降の照合は停止します。市場区分は詳細で確認できた taobao と tmall を分け、未確認は unknown とします。display_cny は公式の人民元表示額です。detail 内の価格と一覧が違う場合、単一価格同士なら price_match が false になります。送料、割引条件、在庫、最終購入額は保証できません。
+- --model に数字を含む型番、--spec に仕様を指定します。複数の --spec はすべて必須です。小米手环の世代・Pro・NFC や「罗技M170 无线鼠标」形式は自動分解できます。一般の商品では明示指定を推奨します。
+- --quote は絞り込み後の最大20件を1秒以上の間隔で詳細照合します。--details N で件数を絞れます。通常検索では既定0件、--all-details で全候補を最大20件確認します。詳細取得に失敗すると以降の照合を停止します。
+- 型番や仕様の不一致、既知の付属品や混在表記は excluded に記録します。商品IDと店舗表示名で重複を除き、一覧と詳細のID・単一価格が一致した市場確認済みの商品を各店先頭1件まで採用します。市場別の件数は market_counts に出ます。--market taobao または --market tmall で集計を限定できます。既定は両市場です。
+- flags の possible_placeholder は99,999元以上、9,999・8,888・6,666・0.01元を念のため除外する判定です。正規の高額品も除外される場合があります。price_mismatch では display_cny と detail.display_cny の両方を残します。
+- 3店舗以上で quote.status が ok となり、中央値・最小値・最大値・平均値を人民元で返します。最高値が最安値の3倍以上なら wide_spread が true になります。条件不足は target_incomplete、件数不足は insufficient_samples とし、相場値を返しません。
+- タイトルの一致を使った推定です。表記ゆれ、付属品、複数モデルを完全には識別できません。指定していない色や容量、選択後のSKU価格、送料、在庫、成約額は未確認です。samples の公式リンクを確認してください。
+
+## 検索範囲
+
+淘宝海外公式が用意したキーワード別一覧の初期表示分を使います。複合語で転送された場合、対応する一般名や先頭語で1回だけ取り直してタイトルを絞り込みます。fallback_from に元の結果を残します。--base で代替語を指定でき、--exact で再検索を止められます。--contains は一部の簡繁字体を統一した部分一致です。no_local_match は取得範囲内の不一致です。
 
 アクセス確認や転送先には進みません。応答形式や地域、通信環境により利用できない場合があります。検索回数の無制限は保証されません。実行例と判断基準は [SKILL.md](taobao/SKILL.md) を参照してください。
 

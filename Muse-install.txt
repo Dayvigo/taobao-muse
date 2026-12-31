@@ -1,1 +1,7 @@
-https://raw.githubusercontent.com/Dayvigo/taobao-muse/main/taobao.zip を取得し、内容を確認してから taobao フォルダを ~/workspace/custom-skills/taobao/ に導入してください。既存の別スキルは削除しないでください。SKILL.md を読み、同じディレクトリで python3 -B scripts/search.py "小米手环" --details 3 を実行してください。淘宝公式のみで一覧件数、詳細のID照合、市場区分、表示価格と不一致、失敗時の status を報告してください。
+https://raw.githubusercontent.com/Dayvigo/taobao-muse/main/taobao.zip を取得し、内容を確認して ~/workspace/custom-skills/taobao/ を更新してください。別スキルは変更しないでください。SKILL.md を読み、同じディレクトリで次を実行してください。
+
+python3 -B scripts/search.py "罗技m170" --model "罗技M170" --spec "无线鼠标" --quote
+python3 -B scripts/search.py "小米手环10 NFC" --quote
+python3 -B scripts/search.py "小米手环" --all-details
+
+淘宝公式のみを使い、認証要求・アクセス検証では停止。各JSONを保存し、検索語の切り替え、取得件数、市場内訳、除外理由、採用店舗と価格、相場の中央値・範囲・平均、価格差の注意を報告してください。採用3店舗未満は相場算出不可としてください。
