@@ -1,7 +1,12 @@
-https://raw.githubusercontent.com/Dayvigo/taobao-muse/main/taobao.zip を取得し、内容を確認して ~/workspace/custom-skills/taobao/ を更新してください。別スキルは変更しないでください。SKILL.md を読み、同じディレクトリで次を実行してください。
+淘宝単体スキルを更新し、Muse VMで実際に検証して。
+https://raw.githubusercontent.com/Dayvigo/taobao-muse/main/taobao.zip
+を一時ディレクトリに取得。中身とSKILL.mdを確認し、~/workspace/custom-skills/taobao/ を更新。他のスキルは変更しないで。このディレクトリで次を順番に実行して。
 
-python3 -B scripts/search.py "罗技m170" --model "罗技M170" --spec "无线鼠标" --quote
-python3 -B scripts/search.py "小米手环10 NFC" --quote
-python3 -B scripts/search.py "小米手环" --all-details
+python3 -B scripts/search.py "小米手环10 NFC" --quote --expand --pages 2 --window 200-300 --window 300-400 --window 250-350 --window 350-450 > band10-nfc.json
+python3 -B scripts/search.py "罗技m170" --model "罗技M170" --spec "无线鼠标" --quote > m170.json
 
-淘宝公式のみを使い、認証要求・アクセス検証では停止。各JSONを保存し、検索語の切り替え、取得件数、市場内訳、除外理由、採用店舗と価格、相場の中央値・範囲・平均、価格差の注意を報告してください。採用3店舗未満は相場算出不可としてください。
+商品取得は world.taobao.com の公開ページだけ。TLS検証は有効のまま、ログイン・APIキー・ブラウザ・外部カタログ・検索抜粋・過去の結果は使わない。認証要求・アクセス検証・通信制限では停止して。ページ送りが page_not_confirmed なら2ページ目成功と数えない。
+
+結果のJSONを両方添付し、検索語と並び順ごとの新規ID数、重複数、統合後件数、詳細照合成功数、除外理由、採用店舗・市場・価格・公式URLを報告して。指定した価格帯は候補を増やすための条件で、帯外の表示価格もあることに注意。商品タイトルに10 Pro、11、交換用バンド、中古、複数仕様が混ざっていないかも確認して。
+
+全採用店の中央値を主な参考価格として最初に示し、範囲と平均を補足して。外れ値候補があれば店舗と価格、除外後の統計も併記。3店舗未満では相場算出不可、5店舗未満では外れ値判定保留。collection_stop、detail_stop、エラーコードがあれば部分取得と明記し、取得失敗を出品ゼロと扱わないで。

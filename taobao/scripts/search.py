@@ -55,14 +55,17 @@ def parse(html, query=None, expected=None):
         items.setdefault(ident, dict(id=ident, title=row["itemName"], shop=row.get("shopName"),
                          display_cny=price(row.get("discntPriceYuan")) or price(row.get("priceZKYuanDouble")),
                          market="unknown", url=url))
-    return dict(status="cards" if items else "unconfirmed", items=list(items.values()))
+    page = data["httpData"]["itemListModuleResponse"].get("page") or {}
+    return dict(status="cards" if items else "unconfirmed", items=list(items.values()),
+                page_no=page.get("pageNo"), total_pages=page.get("totalPages"),
+                sort=data["pageData"].get("sort"), price_window=data["pageData"].get("priceRange"))
 
 
-def fetch(url, query=None, expected=None):
+def fetch(url, query=None, expected=None, *, order="", window="", page=1):
     report = dict(url=url, checked_utc=datetime.now(timezone.utc).isoformat())
     if query is not None:
         report.update(query=query, items=[])
-    if not (ITEM.fullmatch(url) if query is None else url == product_url(query)):
+    if not (ITEM.fullmatch(url) if query is None else url == listing_url(query, order, window, page)):
         return dict(report, status="invalid_url")
     try:
         proc = subprocess.run(["curl", "-q", "-sS", "--compressed", "--max-time", "25",
@@ -100,7 +103,7 @@ def norm(value):
 
 
 BAND = re.compile(r"小米手环(\d{1,2})(pro|max|lite|active|青春版)?", re.I)
-EXCLUDE = re.compile(r"二手|翻新|拆封|拆包|故障|瑕疵|维修|維修|回收|定金|订金|訂金|尾款|租赁|套装|套組|礼包|禮盒|联名|定製|定制|替换|替換|配件|保护膜|保護貼|保护壳|脚贴|腳貼|脚垫|腳墊|微动|小板|收納|收纳|充电器|充电线|表带|腕带|護腕|护腕|电池|原神|非原装|仿制")
+EXCLUDE = re.compile(r"二手|中古|[789]\d?成?新|拆机|拆機|翻新|拆封|拆包|故障|瑕疵|维修|維修|回收|定金|订金|訂金|尾款|租赁|套装|套組|礼包|禮盒|联名|定製|定制|替换|替換|配件|保护膜|保護貼|保护壳|脚贴|腳貼|脚垫|腳墊|微动|小板|收納|收纳|充电器|充电线|表带|腕带|護腕|护腕|电池|原神|非原装|仿制")
 EDITIONS = ("pro", "max", "lite", "active", "ultra", "plus", "mini", "青春版", "陶瓷", "标准", "nfc")
 
 
@@ -169,7 +172,7 @@ def reject_title(title, model, specs):
 
 def price_flags(row):
     d = row.get("detail", {})
-    flags = []
+    flags = ["listing_price_conflict"] if row.get("listing_price_conflict") else []
     a, b = row.get("display_cny"), d.get("display_cny")
     if any(p and (p >= 99999 or p in (9999, 8888, 6666, 0.01)) for p in (a, b)):
         flags.append("possible_placeholder")
@@ -187,6 +190,108 @@ def price_flags(row):
         if not d.get("shop") or (row.get("shop") and norm(row["shop"]) != norm(d["shop"])):
             flags.append("shop_unverified")
     return flags
+
+
+SORTS = ("sales-des", "price-asc", "price-des", "credit-des")
+
+
+def listing_url(query, order="", window="", page=1):
+    params = []
+    if window:
+        if not re.fullmatch(r"[0-9]{1,7}-[0-9]{1,7}", window):
+            raise ValueError("invalid price window")
+        params.append("priceRange=" + window)
+    if order:
+        if order not in SORTS:
+            raise ValueError("invalid sort")
+        params.append("sort=" + order)
+    if page != 1:
+        if page not in range(2, 6):
+            raise ValueError("invalid page")
+        params.append("page=" + str(page))
+    return product_url(query) + ("?" + "&".join(params) if params else "")
+
+
+def collect(query, model, specs, base, extras, windows, pages):
+    key = model or norm(query)
+    variants = [query, base, key, norm(query), key + "".join(specs), *extras]
+    if BAND.fullmatch(key):
+        variants += [key + "".join(specs) + "版", "小米手环"]
+    routes = [(q, "", "") for q in variants if q and len(q) <= 120]
+    routes += [(key, order, "") for order in SORTS[1:]]
+    routes += [(key, order, w) for w in windows for order in SORTS[:3]]
+    sources, rows = [], {}
+    stop = None
+    paging = pages
+    for q, order, window in dict.fromkeys(routes):
+        for number in range(1, paging + 1):
+            if len(sources) >= 32:
+                stop = "source_limit"
+                break
+            if sources:
+                time.sleep(1)
+            url = listing_url(q, order, window, number)
+            result = fetch(url, q, order=order, window=window, page=number)
+            entry = {k: v for k, v in result.items() if k != "items"}
+            entry.update(requested_page=number, requested_sort=order, requested_window=window,
+                         returned=len(result["items"]), new_ids=0, accepted=0)
+            sources.append(entry)
+            if result["status"] in ("redirect", "keyword_mismatch", "no_results"):
+                break
+            if result["status"] != "cards":
+                stop = result["status"]
+                break
+            if number > 1 and result.get("page_no") != number:
+                entry["status"] = "page_not_confirmed"
+                paging = 1
+                break
+            for row in result["items"]:
+                ident = row["id"]
+                if ident not in rows:
+                    rows[ident] = dict(row, source_indexes=[])
+                    entry["new_ids"] += 1
+                existing = rows[ident]
+                existing["source_indexes"].append(len(sources) - 1)
+                if row["display_cny"] != existing["display_cny"]:
+                    existing["listing_price_conflict"] = True
+                entry["accepted"] += 1
+            if not entry["new_ids"] or (result.get("total_pages") or 999) <= number:
+                break
+        if stop:
+            break
+    report = dict(query=query, sources=sources, items=list(rows.values()),
+                  status="cards" if rows else (stop or "no_confirmed_list"),
+                  duplicates=sum(e["accepted"] for e in sources) - len(rows))
+    if stop:
+        report["collection_stop"] = stop
+    return report
+
+
+def distribution(values):
+    result = dict(count=len(values))
+    if len(values) >= 3:
+        result.update(median_cny=round(statistics.median(values), 2),
+                      min_cny=min(values), max_cny=max(values),
+                      mean_cny=round(statistics.mean(values), 2))
+    return result
+
+
+def outliers(samples):
+    values = [r["cny"] for r in samples]
+    result = dict(method="inclusive_iqr_1.5", status="need_five_shops", ids=[])
+    if len(values) < 5:
+        return result
+    low, _, high = statistics.quantiles(values, n=4, method="inclusive")
+    margin = (high - low) * 1.5
+    keep = []
+    for sample in samples:
+        if low - margin <= sample["cny"] <= high + margin:
+            keep.append(sample["cny"])
+        else:
+            result["ids"].append(sample["id"])
+    result.update(status="checked", lower_cny=round(low - margin, 2),
+                  upper_cny=round(high + margin, 2), without_outliers=distribution(keep))
+    return result
 
 
 def summarize(rows, model, specs, market):
@@ -214,19 +319,21 @@ def summarize(rows, model, specs, market):
     if not model or not specs or not any(c.isdigit() for c in model):
         result["status"] = "target_incomplete"
     elif len(values) >= 3:
+        result.update(distribution(values))
         result.update(status="ok", wide_spread=max(values) >= 3 * min(values),
-                      median_cny=round(statistics.median(values), 2),
-                      min_cny=min(values), max_cny=max(values), mean_cny=round(statistics.mean(values), 2))
+                      primary="median_cny", reference_cny=result["median_cny"],
+                      outlier_analysis=outliers(used))
     return result
 
 
 def search(query, details, terms=(), *, quote_mode=False, model=None, specs=(),
-           market="both", base=None, exact=False, all_details=False):
+           market="both", base=None, exact=False, all_details=False, expand=False, extras=(), windows=(), pages=1):
     model, specs = plan(query, model, specs)
-    report = fetch(product_url(query), query)
+    report = (collect(query, model, specs, base, extras, windows, pages) if expand
+              else fetch(product_url(query), query))
     alt = alternate(query, model, base)
     local = list(terms)
-    if not exact and report["status"] == "redirect" and alt and alt != query:
+    if not expand and not exact and report["status"] == "redirect" and alt and alt != query:
         first = report
         time.sleep(1)
         report = fetch(product_url(alt), alt)
@@ -235,6 +342,8 @@ def search(query, details, terms=(), *, quote_mode=False, model=None, specs=(),
             local.extend(query.split())
     report["requested_query"] = query
     report["filters"] = dict(model=model, specs=specs)
+    if expand and not model:
+        local.extend(query.split())
     if report["status"] == "cards":
         report["unfiltered_count"] = len(report["items"])
         if local:
@@ -251,7 +360,10 @@ def search(query, details, terms=(), *, quote_mode=False, model=None, specs=(),
         report.update(items=keep, excluded=excluded)
         if not keep:
             report["status"] = "no_local_match"
-    for row in report["items"][:20 if all_details else details]:
+    limit = 20 if all_details else details
+    if report.get("collection_stop") not in (None, "source_limit"):
+        limit = 0
+    for row in report["items"][:limit]:
         time.sleep(1)
         detail = fetch(row["url"], expected=row["id"])
         row["detail"] = detail
@@ -285,8 +397,21 @@ def main():
     parser.add_argument("--all-details", action="store_true", help="Check up to 20 filtered listings")
     parser.add_argument("--base", help="Alternative keyword for redirected searches")
     parser.add_argument("--exact", action="store_true", help="Disable fallback on redirect")
+    parser.add_argument("--expand", action="store_true", help="Combine official keyword lists and sort orders")
+    parser.add_argument("--extra", action="append", default=[], help="Extra search term (up to 5)")
+    parser.add_argument("--window", action="append", default=[], help="Price discovery hint LOW-HIGH in CNY (up to 5)")
+    parser.add_argument("--pages", type=int, choices=range(1, 6), default=1)
     args = parser.parse_args()
-    if any(not s.strip() or len(s) > 120 for s in [args.model, args.base, *args.spec, *args.contains] if s is not None):
+    if len(args.extra) > 5 or len(args.window) > 5:
+        parser.error("Use up to 5 extra terms and 5 price windows")
+    for w in args.window:
+        if not re.fullmatch(r"[0-9]{1,7}-[0-9]{1,7}", w) or int(w.split("-")[0]) >= int(w.split("-")[1]):
+            parser.error("Expected a price window such as 200-300")
+    if args.extra or args.window or args.pages > 1:
+        args.expand = True
+    if args.expand and (args.exact or args.detail is not None):
+        parser.error("Expanded searches cannot use --exact or --detail")
+    if any(not s.strip() or len(s) > 120 for s in [args.model, args.base, *args.extra, *args.spec, *args.contains] if s is not None):
         parser.error("Use non-empty terms up to 120 characters")
     if args.detail is not None:
         if not ITEM.fullmatch(args.detail) or args.details or args.contains or args.quote or args.all_details or args.model or args.spec or args.base or args.exact or args.market != "both":
@@ -297,7 +422,8 @@ def main():
             parser.error("Provide a product keyword of 1..120 characters")
         result = search(args.query.strip(), args.details, args.contains, quote_mode=args.quote,
                         model=args.model, specs=args.spec, market=args.market, base=args.base,
-                        exact=args.exact, all_details=args.all_details or (args.quote and not args.details))
+                        exact=args.exact, expand=args.expand, extras=args.extra, windows=args.window,
+                        pages=args.pages, all_details=args.all_details or (args.quote and not args.details))
     print(json.dumps(result, indent=2, ensure_ascii=False))
 
 
