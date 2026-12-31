@@ -16,6 +16,7 @@ ROOT = "https://world.taobao.com"
 REGIONS = ("world", "my", "sg", "vn", "mo", "jp", "au", "kr", "th", "nz", "ca", "ph", "kh")
 TRAD = "環羅無線標準裝帶電機鍵盤體舊適護殼聯動軸藍錶"
 SIMPLE = "环罗无线标准装带电机键盘体旧适护壳联动轴蓝表"
+SKU_ROOTS = ("https://www.taobao.com/list/item/", ROOT + "/lang/en-us/item/")
 ITEM = re.compile(r"https://world\.taobao\.com/item/[A-Za-z0-9_=-]{4,180}\.htm")
 
 
@@ -53,6 +54,67 @@ def cards_from_rows(rows, shop_id=None, shop_name=None):
                          display_cny=price(row.get("discntPriceYuan")) or price(row.get("priceZKYuanDouble")),
                          market="unknown", url=url))
     return list(items.values())
+
+
+def properties(data):
+    """Only use numeric filters published in the current catalog."""
+    result = {}
+    nav = data["httpData"].get("navigatorModuleResponse") or {}
+    for prop in nav.get("propertyList") or []:
+        key = numeric_id(prop.get("propertyId"))
+        for entry in prop.get("valueList") or []:
+            token = numeric_id(entry.get("valueId"))
+            label = entry.get("valueName")
+            if key and token and isinstance(label, str) and label.strip():
+                result[key + "-" + token] = label[:80]
+    return result
+
+
+def product_family(model):
+    if BAND.fullmatch(model):
+        return "小米手环"
+    return re.sub(r"[a-z]*\d[\da-z.+-]*$", "", model) or model
+
+
+def book_for(directory, category):
+    key = norm(category)
+    if not re.fullmatch(r"[\w-]{1,60}", key):
+        raise ValueError("Invalid category: use a short name without paths")
+    return directory / ("shops-" + key + ".json")
+
+
+def facet_routes(query, options, specs, model):
+    target = norm(query) == model
+    def rank(k):
+        label = norm(options[k]).replace("測", "测").replace("監", "监")
+        if label in specs:
+            return 0
+        if label in ("防水", "心率监测", "睡眠监测", "miui"):
+            return 2
+        if "ios" in label or "android" in label:
+            return 1
+        return 3
+    order = sorted(options, key=rank)
+    return [(query, "", "", "world", "property:" + key)
+            for key in order[:(12 if target else 4)]]
+
+
+def other_sku_pages(row, detail):
+    """Never derive an SKU price from a review, a different product or a currency conversion."""
+    token = row["url"].split("/")[-1]
+    checks = []
+    for base in SKU_ROOTS:
+        time.sleep(1)
+        alt = fetch(base + token, expected=row["id"], alternate=True)
+        checks.append(dict(url=alt["url"], status=alt["status"], http=alt.get("http"),
+                           priced_skus=len(alt.get("skus", []))))
+        if alt["status"] in ("access_check", "curl_error", "http_error", "unconfirmed"):
+            return checks, alt["status"]
+        if alt.get("skus") and alt.get("shop_id") and alt["shop_id"] == detail.get("shop_id"):
+            detail["skus"] = alt["skus"]
+            detail["sku_source"] = alt["url"]
+            break
+    return checks, None
 
 
 def parse(html, query=None, expected=None, shop_id=None):
@@ -105,17 +167,21 @@ def parse(html, query=None, expected=None, shop_id=None):
     page = data["httpData"]["itemListModuleResponse"].get("page") or {}
     return dict(status="cards" if items else "unconfirmed", items=items,
                 page_no=page.get("pageNo"), total_pages=page.get("totalPages"),
+                options=properties(data), pvids=data["pageData"].get("pvids"),
                 sort=data["pageData"].get("sort"), price_window=data["pageData"].get("priceRange"))
 
 
-def fetch(url, query=None, expected=None, *, shop_id=None, order="", window="", page=1, region="world"):
+def fetch(url, query=None, expected=None, *, shop_id=None, order="", window="", page=1, region="world", prop="", alternate=False):
     report = dict(url=url, checked_utc=datetime.now(timezone.utc).isoformat())
     if query is not None:
         report.update(query=query, items=[])
-    if shop_id is not None:
+    if alternate:
+        valid = bool(expected and any(url.startswith(base) and ITEM.fullmatch(ROOT + "/item/" + url[len(base):])
+                                      for base in SKU_ROOTS))
+    elif shop_id is not None:
         valid = query is None and numeric_id(shop_id) and url == shop_url(shop_id, page)
     else:
-        valid = ITEM.fullmatch(url) if query is None else url == listing_url(query, order, window, page, region)
+        valid = ITEM.fullmatch(url) if query is None else url == listing_url(query, order, window, page, region, prop)
     if not valid:
         return dict(report, status="invalid_url")
     try:
@@ -251,8 +317,12 @@ def price_flags(row):
 SORTS = ("sales-des", "price-asc", "price-des", "credit-des")
 
 
-def listing_url(query, order="", window="", page=1, region="world"):
+def listing_url(query, order="", window="", page=1, region="world", prop=""):
     params = []
+    if prop:
+        if not re.fullmatch(r"[0-9]{1,24}-[0-9]{1,24}", prop):
+            raise ValueError("Invalid property")
+        params.append("pvids=" + prop)
     if window:
         if not re.fullmatch(r"[0-9]{1,7}-[0-9]{1,7}", window):
             raise ValueError("invalid price window")
@@ -298,11 +368,16 @@ def regional_routes(key, specs):
                 yield form, "", "", "world", "script"
 
 
-def collect(query, model, specs, base, extras, windows, pages, regional=False, no_filters=False):
+def collect(query, model, specs, base, extras, windows, pages, regional=False, no_filters=False, discover=False):
     key = model or norm(query)
     variants = [query, base, key, norm(query), key + "".join(specs), *extras]
     if BAND.fullmatch(key):
         variants += [key + "".join(specs) + "版", "小米手环"]
+    if discover:
+        family = product_family(key)
+        variants.extend([family, family + "".join(specs), key + "正品"])
+        if BAND.fullmatch(key):
+            variants.extend(["小米智能手环" + key[4:], "小米运动手环"])
     routes = [(q, "", "", "world", "keyword") for q in variants if q and len(q) <= 120]
     if not no_filters:
         routes += [(key, order, "", "world", "sort") for order in SORTS[1:]]
@@ -315,12 +390,17 @@ def collect(query, model, specs, base, extras, windows, pages, regional=False, n
     skipped, visited = {}, set()
     stop = None
     paging = pages
+    labels = {}
     for q, order, window, region, group in routes:
-        route = (q, order, window, region)
+        prop = group.split(":", 1)[1] if group.startswith("property:") else ""
+        route = (q, order, window, region, prop)
         if route in visited or len(q) > 120:
             continue
         visited.add(route)
         adaptive = group in ("sort", "window") or group.startswith("region:")
+        if prop and streaks.get(("ignored",q),0) >= 2:
+            skipped["property:" + q] = skipped.get("property:" + q,0) + 1
+            continue
         if adaptive and streaks.get(group, 0) >= 2:
             skipped[group] = skipped.get(group, 0) + 1
             continue
@@ -330,12 +410,18 @@ def collect(query, model, specs, base, extras, windows, pages, regional=False, n
                 break
             if sources:
                 time.sleep(1)
-            url = listing_url(q, order, window, number, region)
-            result = fetch(url, q, order=order, window=window, page=number, region=region)
+            url = listing_url(q, order, window, number, region, prop)
+            result = fetch(url, q, order=order, window=window, page=number, region=region, prop=prop)
+            options = result.pop("options", {})
+            if discover and group == "keyword" and q in (key, product_family(key)) and options:
+                labels[q] = options
+                routes.extend(facet_routes(q, options, specs, model))
             entry = {k: v for k, v in result.items() if k != "items"}
             entry.update(region=region, group=group, requested_page=number,
                          requested_sort=order, requested_window=window,
                          returned=len(result["items"]), new_ids=0, accepted=0)
+            if prop:
+                entry.update(requested_property=prop, property_name=labels[q][prop])
             sources.append(entry)
             if result["status"] in ("redirect", "keyword_mismatch", "no_results"):
                 break
@@ -348,7 +434,11 @@ def collect(query, model, specs, base, extras, windows, pages, regional=False, n
             entry["same_order_as"] = first if duplicate else None
             entry["parameters_match"] = ((not order or result.get("sort") == order)
                                          and (not window or result.get("price_window") == window)
-                                         and (number == 1 or result.get("page_no") == number))
+                                         and (number == 1 or result.get("page_no") == number)
+                                         and (not prop or result.get("pvids") == prop))
+            if prop:
+                ignored = duplicate and not entry["parameters_match"]
+                streaks["ignored",q] = streaks.get(("ignored",q),0) + 1 if ignored else 0
             if number > 1 and result.get("page_no") != number:
                 entry["status"] = "page_not_confirmed"
                 paging = 1
@@ -520,21 +610,31 @@ def discover_shops(report, model, maximum, groups=None, shop_pages=1, other=None
     """Follow one public shop hop from listings and up to two seed details."""
     rows = {x["id"]: x for x in report["items"]}
     seeds = {}
-    family = "小米手环" if BAND.fullmatch(model) else model
+    family = product_family(model) if report.get("discovery") or BAND.fullmatch(model) else model
+    targets = [model] + ([norm(other)] if other else [])
+    def score(row):
+        title = norm(row["title"])
+        if any(not reject_title(title, m, specs) for m in targets):
+            return 0
+        if any(m in title for m in targets) and all(v in title for v in specs):
+            return 1
+        return 2 if any(m in title for m in targets) else 3
     for row in rows.values():
         title = norm(row["title"])
         if family not in title or EXCLUDE.search(title) or re.search("膜|适用|底座|贴|充电|维修|外壳", title):
             continue
-        seeds.setdefault(row.get("shop_id") or row["id"], row)
+        key = row.get("shop_id") or row["id"]
+        if key not in seeds or score(row) < score(seeds[key]):
+            seeds[key] = row
     groups = groups or read_ids(None)
     known = {sid for ids in groups.values() for sid in ids}
     report["discovered_shop_ids"] = [k for k, row in seeds.items() if row.get("shop_id")]
-    targets = [model] + ([norm(other)] if other else [])
     def affinity(k):
-        t = norm(seeds[k]["title"])
-        return (not any(m in t for m in targets), "nfc" not in t)
+        return score(seeds[k])
     fresh = sorted((sid for sid in seeds if sid not in known), key=affinity)
     queue = groups["matched"] + groups["pending"] + fresh + groups["visited"]
+    if report.get("discovery"):
+        queue.sort(key=lambda k: affinity(k) if k in seeds else 2)
     visits = []
     page_supported = True
     report["shop_visits"] = visits
@@ -655,9 +755,9 @@ def discover_shops(report, model, maximum, groups=None, shop_pages=1, other=None
 
 def search(query, details, terms=(), *, quote_mode=False, model=None, specs=(),
            market="both", base=None, exact=False, all_details=False, expand=False, extras=(), windows=(), pages=1,
-           regional=False, no_filters=False, shops=0, also_model=None, groups=None, shop_pages=1):
+           regional=False, no_filters=False, shops=0, also_model=None, groups=None, shop_pages=1, discover=False):
     model, specs = plan(query, model, specs)
-    report = (collect(query, model, specs, base, extras, windows, pages, regional, no_filters) if expand
+    report = (collect(query, model, specs, base, extras, windows, pages, regional, no_filters, discover) if expand
               else fetch(product_url(query), query))
     alt = alternate(query, model, base)
     local = list(terms)
@@ -669,6 +769,7 @@ def search(query, details, terms=(), *, quote_mode=False, model=None, specs=(),
         if not BAND.fullmatch(model):
             local.extend(query.split())
     report["requested_query"] = query
+    report["discovery"] = discover
     report["filters"] = dict(model=model, specs=specs)
     if expand and not model:
         local.extend(query.split())
@@ -679,7 +780,7 @@ def search(query, details, terms=(), *, quote_mode=False, model=None, specs=(),
         return compare(current, target, specs, local, details, all_details, quote_mode, market, bool(shops))
     if also_model:
         other = dict(status=report["status"], items=[dict(r) for r in report["items"]],
-                     filters=dict(model=norm(also_model), specs=specs))
+                     filters=dict(model=norm(also_model), specs=specs), discovery=discover)
     result = evaluate(report, model)
     if also_model:
         reason = result.get("collection_stop") or result.get("detail_stop")
@@ -687,6 +788,49 @@ def search(query, details, terms=(), *, quote_mode=False, model=None, specs=(),
             other["collection_stop"] = reason
         result["comparison"] = evaluate(other, norm(also_model))
     return result
+
+
+def corroborate(report, market):
+    """Separate benchmark. Never override the original list/detail mismatch."""
+    samples, stores, names = [], set(), set()
+    result = dict(status="insufficient_samples", samples=samples, market=market, count=0,
+                  basis="three_official_detail_views", listing_disagreement=True)
+    report["detail_reference"] = result
+    for row in report["items"]:
+        if row["flags"] not in ([], ["price_mismatch"]) or row.get("selected_sku"):
+            continue
+        detail = row["detail"]
+        sid = row.get("shop_id")
+        name = norm(detail["shop"])
+        if not sid or not name or sid in stores or name in names or detail.get("skus"):
+            continue
+        checks = []
+        row["price_checks"] = checks
+        for root in SKU_ROOTS:
+            url = root + row["url"].split("/")[-1]
+            time.sleep(1)
+            alt = fetch(url, expected=row["id"], alternate=True)
+            checks.append(alt)
+            if alt["status"] not in ("detail", "redirect", "unavailable", "id_mismatch"):
+                report["detail_stop"] = alt["status"]
+                break
+            if (alt["status"] != "detail" or alt["id"] != row["id"] or alt.get("shop_id") != sid
+                    or alt.get("market") != row["market"] or alt.get("range_price") is not False
+                    or alt.get("skus") or alt.get("display_cny") != detail["display_cny"]):
+                break
+        else:
+            samples.append(dict(id=row["id"], shop=detail["shop"], market=row["market"],
+                                shop_id=sid, cny=detail["display_cny"],
+                                listing_cny=row["display_cny"], url=row["url"]))
+            stores.add(sid)
+            names.add(name)
+        if report.get("detail_stop"):
+            break
+    result.update(distribution([x["cny"] for x in samples]))
+    if len(samples) >= 3:
+        result.update(status="reference_only", reference_cny=result["median_cny"],
+                      outlier_analysis=outliers(samples))
+    result["partial"] = bool(report.get("detail_stop"))
 
 
 def compare(report, model, specs, local, details, all_details, quote_mode, market, check_skus=False):
@@ -731,9 +875,15 @@ def compare(report, model, specs, local, details, all_details, quote_mode, marke
             report["detail_stop"] = detail["status"]
             break
         if row.get("needs_sku"):
+            checks, stop = [], None
+            if report.get("discovery") and not detail.get("skus"):
+                checks, stop = other_sku_pages(row, detail)
             sku = choose_sku(detail, model, specs)
             report["sku_checks"].append(dict(id=row["id"], url=row["url"], title=row["title"],
-                                              priced_skus=len(detail.get("skus", [])), selected=sku))
+                                              priced_skus=len(detail.get("skus", [])), selected=sku, alternate_pages=checks))
+            if stop:
+                report["detail_stop"] = stop
+                break
             if not sku:
                 continue
             row["selected_sku"] = sku
@@ -758,6 +908,10 @@ def compare(report, model, specs, local, details, all_details, quote_mode, marke
                                for k in ("taobao", "tmall", "unknown")}
     if quote_mode:
         report["quote"] = summarize(report["items"], model, specs, market)
+        if (report.get("discovery") and not report.get("detail_stop") and not report.get("collection_stop")
+                and report["quote"]["status"] == "insufficient_samples"
+                and any(r["flags"] == ["price_mismatch"] for r in report["items"])):
+            corroborate(report, market)
         report["quote"]["partial"] = bool(report.get("collection_stop") or report.get("detail_stop"))
     return report
 
@@ -787,7 +941,27 @@ def main():
     parser.add_argument("--also-model", help="Compare a second Xiaomi Band model with the same spec")
     parser.add_argument("--shop-book", type=Path, help="Local JSON file containing only grouped shop IDs")
     parser.add_argument("--shop-pages", choices=range(1, 9), type=int, default=1)
+    parser.add_argument("--discover", action="store_true", help="Find shops with property links from official listings")
+    parser.add_argument("--category", help="Separate ID book name for this product category")
+    parser.add_argument("--book-dir", type=Path, help="Folder for category books")
+    parser.add_argument("--fresh", action="store_true", help="Do not read or write saved shop IDs")
     args = parser.parse_args()
+    if args.discover:
+        args.shops = args.shops or 6
+        args.quote = True
+        if args.no_filters or args.regional:
+            parser.error("--discover uses official pvids and cannot combine with --no-filters or --regional")
+    if args.book_dir and not args.category:
+        parser.error("--book-dir requires --category")
+    if args.fresh and (args.shop_book or args.category):
+        parser.error("--fresh cannot use an ID book")
+    if args.category:
+        if args.shop_book:
+            parser.error("Use --category or --shop-book, not both")
+        try:
+            args.shop_book = book_for(args.book_dir or Path.home()/"workspace"/"taobao-shops", args.category)
+        except ValueError as exc:
+            parser.error(str(exc))
     if (args.shop_book or args.shop_pages > 1) and not args.shops:
         parser.error("Use --shops with --shop-book or --shop-pages")
     if args.shop_book and (args.shop_book.is_symlink() or args.shop_book.suffix.lower() != ".json"):
@@ -831,8 +1005,12 @@ def main():
                         model=args.model, specs=args.spec, market=args.market, base=args.base,
                         exact=args.exact, expand=args.expand, extras=args.extra, windows=args.window,
                         pages=args.pages, regional=args.regional, no_filters=args.no_filters, shops=args.shops, also_model=args.also_model,
-                        groups=groups, shop_pages=args.shop_pages,
+                        groups=groups, shop_pages=args.shop_pages, discover=args.discover,
                         all_details=args.all_details or (args.quote and not args.details))
+    if args.shops:
+        result["prior_shop_count"] = sum(map(len, groups.values()))
+        result["category"] = args.category
+        result["book_enabled"] = bool(args.shop_book)
     if args.shop_book and "shop_visits" in result:
         save_ids(args.shop_book, groups, result)
     print(json.dumps(result, indent=2, ensure_ascii=False))

@@ -30,6 +30,34 @@ python3 -B scripts/search.py "机械键盘" --all-details
 - 3店舗以上で quote.status が ok となり、中央値・最小値・最大値・平均値を人民元で返します。最高値が最安値の3倍以上なら wide_spread が true になります。条件不足は target_incomplete、件数不足は insufficient_samples とし、相場値を返しません。
 - タイトルの一致を使った推定です。表記ゆれ、付属品、複数モデルを完全には識別できません。指定していない色や容量、選択後のSKU価格、送料、在庫、成約額は未確認です。samples の公式リンクを確認してください。
 
+## 事前登録なしで取扱店を探す
+
+~~~sh
+python3 -B scripts/search.py "小米手环9 NFC" --discover --fresh
+python3 -B scripts/search.py "罗技m170" --model "罗技M170" --spec "无线鼠标" --discover --fresh
+~~~
+
+--discover は相場計算と店舗探索を有効にする。既定は6店舗。--fresh は既存の店舗IDを一切読み書きしない。prior_shop_count が0であることを確認する。商品名から型番と仕様を抽出し、一般商品では --model と --spec を明示する。--extra で別名を追加できる。型番や仕様が曖昧なときは確認を優先する。
+
+公式ページの公開属性一覧から仕様に合う検索条件を選び、pvids を付けて商品を探す。sort、priceRange、ブラウザ、APIキーは使わない。--no-filters、--regional との併用は不可。sources の property_name、parameters_match、new_ids を確認する。属性の指定が無視され同じページが続けば、その検索語の残りの属性を省く。属性は発見の手掛かりに限り、仕様は個々の商品で確認する。指定型番・仕様の一致候補がある店を優先し、別世代や複数仕様を扱う店も探索する。
+
+複数仕様で価格が取れない場合は同じ商品の公式中国語ページ（www.taobao.com/list/item/）と英語ページ（world.taobao.com/lang/en-us/item/）も調べる。商品IDと店舗IDを照合し、SKU名と人民元の価格が確認できたものだけを検討する。sku_checks の alternate_pages に結果を残す。レビューや現地通貨の換算価格はSKU価格として使わない。認証要求やアクセス検証で停止する。
+
+### 参考値と通常の相場を分ける
+
+一覧と詳細で価格が違った商品は price_mismatch のまま通常の quote から除く。--discover で採用不足の場合に限り、価格差のある候補があれば、世界向け・中国本土向け・英語版の公式詳細を照合する。商品ID、店舗ID、市場、単一価格が3ページとも一致した商品を各店1件だけ採る。価格付きSKUの選択が必要なものは含めない。
+
+detail_reference.status が reference_only なら、通常の相場は算出不可と明記し、補足として「公式詳細3表示で一致した参考額」と店舗数・中央値・一覧との価格差を示す。同一商品の3表示は1店舗分であり、独立した3店舗ではない。異なる3店舗未満なら参考中央値も算出しない。タイトルで照合した仕様の表示額であり、SKU選択後の支払額は未確認。price_checks に照合したURLを記録する。
+
+## カテゴリ別に店舗IDを保存する
+
+~~~sh
+python3 -B scripts/search.py "小米手环9 NFC" --discover --category smart-bands
+python3 -B scripts/search.py "罗技m170" --model "罗技M170" --spec "无线鼠标" --discover --category mice
+~~~
+
+継続調査では --fresh を外し、商品カテゴリごとに固定した --category 名を使う。保存先は ~/workspace/taobao-shops/shops-カテゴリ名.json。--book-dir でフォルダを変更できる。初回は空の状態から始め、以降は同じカテゴリの店舗IDだけを引き継ぐ。--shop-book を直接指定する従来の方法も利用可能。価格と商品情報は保存せず、調査ごとに公式から取得する。集計対象外の店舗と取扱実績のある店舗を混同しない。
+
 ## 店舗IDを使った再訪とSKUの確認
 
 ~~~sh

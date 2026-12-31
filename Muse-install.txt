@@ -1,20 +1,24 @@
-Taobao単体スキルを最新版に更新し、店舗IDだけを引き継いで価格を毎回取得できるか、Muse VMで実証して。
+淘宝の店舗自動発見版をMuse VMで実証して。
 
 https://raw.githubusercontent.com/Dayvigo/taobao-muse/main/taobao.zip
 
-一時ディレクトリに展開して内容を確認し、~/workspace/custom-skills/taobao/ を更新。SKILL.mdを読んでから、そのディレクトリで作業して。他のスキルは変更しないで。
+一時フォルダに展開し、スクリプトとSKILL.mdを確認してから ~/workspace/custom-skills/taobao/ を更新。既存の店舗IDファイルや他のスキルは変更しない。スキルのディレクトリで以下を1つずつ実行して。認証要求・アクセス検証・通信制限に遭遇したら、その時点で以降のテストも終了して再試行しないで。
 
-初回のみ添付の band-shop-ids.json を ~/workspace/band-shop-ids.json に置いて。すでに同ファイルがある場合は上書きせず、内容が matched、pending、visited の店舗ID配列だけであることを確認して使用。添付も既存ファイルもなければ、初回は空から開始したことを明記して。
+1. 登録ゼロで旧型番を探索
+python3 -B scripts/search.py "小米手环9 NFC" --discover --fresh --shops 6 > band9-fresh.json
 
-python3 -B scripts/search.py "小米手环10 NFC" --shops 15 --shop-pages 2 --shop-book ~/workspace/band-shop-ids.json --also-model "小米手环9" --quote --extra "小米手环11" --extra "小米手环10正品" > band-live.json
+2. 別カテゴリの登録ゼロテスト
+python3 -B scripts/search.py "罗技m170" --model "罗技M170" --spec "无线鼠标" --discover --fresh --shops 5 > m170-fresh.json
 
-world.taobao.comの公式公開ページだけを使い、sort、priceRange、検索一覧のページ指定は禁止。店舗の2ページ目は検証してよい。TLS検証は有効のまま。ログイン、ブラウザ、APIキー、外部カタログ、検索抜粋、過去の価格・商品情報は使わない。認証・アクセス検証・通信制限で停止した場合は再実行せず、その時点の結果を報告して。
+3. 新しい一時フォルダに2カテゴリのID帳を分ける
+BOOKS=$(mktemp -d)
+python3 -B scripts/search.py "小米手环9 NFC" --discover --category smart-bands --book-dir "$BOOKS" --shops 3 --details 3 > band9-book.json
+python3 -B scripts/search.py "罗技m170" --model "罗技M170" --spec "无线鼠标" --discover --category mice --book-dir "$BOOKS" --shops 3 --details 3 > mice-book.json
 
-・shop_visits の priority 別の試行数と成功数、過去の実績店と未訪問店を優先できたか
-・店舗の next_pages で要求番号と応答番号、新規ID数、shop_paging_stop
-・sku_checks の確認数、実際に価格付きSKUが返った件数。レビューのskuInfoは使わない
-・10 NFCはquote、9 NFCはcomparison.quoteを確認。採用店舗、商品名、公式URL、一覧と詳細の価格、除外理由、partial と停止理由
-・同一仕様3店舗以上のみ中央値中心に集計。5店舗未満では外れ値の自動除外をしない。タイトル判定とSKU照合を区別する
-・更新後のIDファイルに価格、商品ID、URLが含まれていないことを確認
+各調査で以前のIDや価格を渡さず prior_shop_count=0 を確認。1と2はbook_enabled=false。3は一時フォルダ内のshops-smart-bands.jsonとshops-mice.jsonが別々に作成され、matched・pending・visitedの店舗IDだけが入っていることを確認。既存のID帳とは統合しないで。
 
-band-live.json と更新後の band-shop-ids.json を別々に添付して。
+公開ページはworld.taobao.com、同サイトの英語版とwww.taobao.com/list/item/だけ。ログイン・APIキー・ブラウザ・外部カタログ・検索抜粋は使用禁止。TLS検証は有効にして。公式が表示する商品の属性指定pvidsは使用可。sort、priceRangeは使わない。
+
+各結果で検索語、property_name、要求した属性と応答のpvidsの一致、新規ID数、発見店舗数、訪問店舗数、詳細照合数、相場への採用数、価格不一致、SKU別価格の有無と停止理由を報告。9 Pro、混在仕様、中古品、付属品を混ぜない。
+
+quoteとdetail_referenceを分けて報告。通常基準で3店未満なら通常相場は算出不可。公式詳細の3表示が同じ商品・店舗・価格で一致し、別々の3店舗以上でreference_onlyとなった場合は参考値として中央値を示す。一覧価格と詳細価格、店舗名と公式URLを併記して。SKU選択後の確定額とは扱わない。取得できたJSONを添付して。
